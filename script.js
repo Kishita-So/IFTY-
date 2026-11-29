@@ -762,6 +762,8 @@ let iftyCloudOnlineListenerInstalled = false;
 // STEP210: retain local changes that occur during an asynchronous cloud upload.
 let iftyCloudChangeSerial = 0;
 let ifty210CloudLoadInFlight = false;
+// STEP248: do not upload automatically after an unsuccessful cloud check.
+let ifty248BlockedToken = null;
 const ifty210FailedLocalWrites = new Set();
 let ifty210CorruptLocalData = false;
 let ifty210StorageAlertShown = false;
@@ -1618,6 +1620,7 @@ function renderIftySideMenu() {
       <button class="ifty-side-menu-item" type="button" onclick="closeIftySideMenu(); openIftyBasicSentences();">📝 ${escapeHtml(getIftySideMenuDisplayText('basicSentences'))}</button>
       <button class="ifty-side-menu-item" type="button" onclick="closeIftySideMenu(); openIftyConversation();">${ifty216Markup("🗣 英会話","🗣 ENGLISH CONVERSATION")}</button>
       <button class="ifty-side-menu-item" type="button" onclick="closeIftySideMenu(); openIftyWriting217();">${ifty216Markup("📝 英作文演習","📝 ENGLISH WRITING")}</button>
+      <button class="ifty-side-menu-item" type="button" onclick="closeIftySideMenu(); openIftyExternal247();">${ifty216Markup("外部AI教材生成","EXTERNAL AI IMPORT")}</button>
       <button class="ifty-side-menu-item" type="button" onclick="closeIftySideMenu(); openIftyText224();">${ifty216Markup("📖 音読サポート","📖 READ-ALOUD SUPPORT")}</button>
       <button class="ifty-side-menu-item" type="button" onclick="closeIftySideMenu(); openIftyYears();">📅 ${escapeHtml(getIftySideMenuDisplayText('years'))}</button>
       <button class="ifty-side-menu-item" type="button" onclick="closeIftySideMenu(); openIftyPlaces();">🗺️ ${escapeHtml(getIftyHomeSubjectNameMode()==='ja'?'地図・地名':'PLACES')}</button>
@@ -5012,6 +5015,7 @@ window.openIftyHome = function() {
         <button type="button" onclick="openIftyBasicSentences()" style="background:#059669;color:white;">📝 BASIC SENTENCES ${stats.basicSentences}</button>
         <button type="button" onclick="openIftyConversation()" style="background:#0f766e;color:white;">${ifty216Markup("🗣 英会話","🗣 ENGLISH CONVERSATION")}</button>
         <button type="button" onclick="openIftyWriting217()" style="background:#4338ca;color:white;">${ifty216Markup("📝 英作文演習","📝 ENGLISH WRITING")}</button>
+        <button type="button" onclick="openIftyExternal247()" style="background:#075985;color:white;">${ifty216Markup("外部AI教材生成","EXTERNAL AI IMPORT")}</button>
         <button type="button" onclick="openIftyText224()" style="background:#155e75;color:white;">${ifty216Markup("📖 音読サポート","📖 READ-ALOUD SUPPORT")}</button>
         <button type="button" onclick="openIftyYears()" style="background:#b45309;color:white;">📅 YEARS ${stats.years}</button>
         <button type="button" onclick="openIftyPlaces()" style="background:#155e75;color:white;">🗺️ ${escapeHtml(getIftyHomeSubjectNameMode()==='ja'?'地図・地名':'PLACES')}</button>
@@ -14930,6 +14934,7 @@ function storeIftyAccountSession(account, token) {
 }
 
 function clearIftyAccountSession() {
+  ifty248BlockedToken = null;
   ifty243CancelRetry(); ifty243RetryCount = 0;
   ifty213ClearAccountCache(currentUser);
   stopIftyActivityHeartbeat();
@@ -15146,7 +15151,63 @@ function setIftyCloudStatus(text, kind = 'normal') {
   status.style.color = kind === 'error' ? '#dc2626' : kind === 'ok' ? '#0f766e' : kind === 'offline' ? '#b45309' : '#64748b';
 }
 
+// STEP248: cloud-only transport. Old Workers still return ordinary JSON.
+function ifty248CloudException(code, phase, status = 0, data = {}) {
+  const e = new Error(code); e.status = status; e.data = {...data, code}; e.ifty248Phase = phase; return e;
+}
+function ifty248DecodeCloudPacked(packed) {
+  if (typeof packed !== 'string' || !packed.startsWith('IFTY243GZ:') || packed.length > 1800000) throw new Error('Invalid packed cloud data');
+  const binary = atob(packed.slice('IFTY243GZ:'.length));
+  const bytes = new Uint8Array(binary.length);
+  for (let i=0;i<bytes.length;i++) bytes[i]=binary.charCodeAt(i);
+  const inflater = new (ifty245Codec().Inflate)();
+  const decoder = new TextDecoder('utf-8', {fatal:true});
+  let size=0, text='';
+  inflater.onData = chunk => { size+=chunk.length; if(size>4000000) throw new Error('Oversized cloud data'); text+=decoder.decode(chunk,{stream:true}); };
+  if (!inflater.push(bytes,true) || inflater.err || !inflater.ended) throw new Error('Invalid gzip');
+  text+=decoder.decode();
+  return JSON.parse(text);
+}
+function ifty248ValidateCloudPayload(p) {
+  if (!p || !Array.isArray(p.folders) || !p.practiceData || typeof p.practiceData !== 'object' || Array.isArray(p.practiceData)) throw ifty248CloudException('CLOUD_DATA_INVALID','データ形式検証',0,{retryable:false});
+}
+async function ifty248CloudApi(type, payload) {
+  const start=Date.now(); let phase='リクエスト作成', response=null, timer=null;
+  const controller=new AbortController();
+  try {
+    const body=JSON.stringify({type,...payload,...(type==='cloud_load'?{acceptPacked248:true}:{})});
+    phase='サーバー接続';
+    timer=setTimeout(()=>controller.abort(),60000);
+    response=await fetch(WORKER_URL,{method:'POST',headers:{'Content-Type':'application/json'},body,signal:controller.signal,redirect:'error',cache:'no-store',referrerPolicy:'no-referrer'});
+    phase='レスポンス読み込み';
+    const raw=await response.text();
+    phase='JSON解析'; let data;
+    try { data=JSON.parse(raw); } catch (_) { throw ifty248CloudException('CLOUD_RESPONSE_NOT_JSON',phase,response.status,{retryable:response.status>=500}); }
+    if (!data || typeof data!=='object' || Array.isArray(data)) throw ifty248CloudException('CLOUD_RESPONSE_INVALID',phase,response.status,{retryable:false});
+    if (!response.ok) {
+      const err=new Error(typeof data.error==='string'?data.error:'HTTP '+response.status);
+      err.status=response.status; err.data=data; err.ifty248Phase='サーバー処理'; throw err;
+    }
+    phase='データ形式検証';
+    if(type==='cloud_load') {
+      if(typeof data.exists!=='boolean'||!Number.isSafeInteger(data.revision)||data.revision<0||(!data.exists&&data.revision!==0)||(data.exists&&data.revision<1)) throw ifty248CloudException('CLOUD_RESPONSE_INVALID',phase,response.status,{retryable:false});
+      if(data.exists) {
+        if(Object.prototype.hasOwnProperty.call(data,'packed248')) {
+          phase='圧縮データ展開';
+          try { data.payload=ifty248DecodeCloudPacked(data.packed248); } catch (_) { throw ifty248CloudException('CLOUD_PACKED_INVALID',phase,response.status,{retryable:false}); }
+          delete data.packed248;
+        }
+        ifty248ValidateCloudPayload(data.payload);
+      }
+    } else if(data.ok!==true||!Number.isSafeInteger(data.revision)||data.revision<1) throw ifty248CloudException('CLOUD_SAVE_ACK_INVALID',phase,response.status,{retryable:false});
+    return data;
+  } catch(error) {
+    const e=error?.ifty248Phase ? error : ifty248CloudException(controller.signal.aborted?'CLOUD_TIMEOUT':phase==='サーバー接続'||phase==='レスポンス読み込み'?'CLOUD_NETWORK':'CLOUD_CLIENT_ERROR',phase,response?.status||0,{retryable:phase==='サーバー接続'||phase==='レスポンス読み込み'});
+    e.ifty248Elapsed=Date.now()-start; throw e;
+  } finally { if(timer!==null) clearTimeout(timer); }
+}
 async function iftyAccountApi(type, payload = {}) {
+  if(type==='cloud_load'||type==='cloud_save') return ifty248CloudApi(type,payload);
   const response = await iftyAlliaFetch(WORKER_URL, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -16212,10 +16273,17 @@ async function ifty210AuthorizeRemoteReplacement(remotePayload, sourceLabel) {
   return approved;
 }
 
+function ifty248WriteCloudMeta(key,value) {
+  try { localStorage.setItem(key,value); } catch(error) {
+    if (!['QuotaExceededError','NS_ERROR_DOM_QUOTA_REACHED'].includes(error?.name)) throw error;
+    ifty245CompactExisting(currentUser,key);
+    localStorage.setItem(key,value);
+  }
+}
 function markIftyCloudDirty() {
   if (!iftyAccount) return;
   iftyCloudChangeSerial++;
-  try { localStorage.setItem(getIftyCloudDirtyKey(), '1'); }
+  try { ifty248WriteCloudMeta(getIftyCloudDirtyKey(), '1'); }
   catch (error) {
     if (!ifty210FailedLocalWrites.size) ifty210ShowDataWarning('同期待ち状態を端末に保存できません。データのファイル書き出しを行ってください。');
   }
@@ -16237,26 +16305,37 @@ function ifty243CloudErrorText(error) {
   const status = Number(error?.status || 0);
   const code = String(error?.data?.code || '').replace(/[^A-Z0-9_]/g,'').slice(0,80);
   const id = String(error?.data?.requestId || '').replace(/[^a-zA-Z0-9-]/g,'').slice(0,80);
-  return (status ? 'HTTP '+status : '通信エラー') + (code?' / '+code:'') + (id?' / ID '+id:'');
+  const name = String(error?.name || '').replace(/[^a-zA-Z0-9_]/g,'').slice(0,60);
+  return [error?.ifty248Phase || '同期処理',status?'HTTP '+status:'端末・通信処理',code||name,id?'ID '+id:'',Number.isFinite(error?.ifty248Elapsed)?(error.ifty248Elapsed/1000).toFixed(1)+'秒':''].filter(Boolean).join(' / ');
 }
 function ifty243ShowCloudFailure(message, error) {
-  ifty210ShowDataWarning(message);
+  ifty210ShowDataWarning(message + (ifty210FailedLocalWrites.size ? ' 端末保存にも失敗しています。先にファイルを書き出してください。' : ''));
   const warning = document.getElementById('ifty210DataWarning');
   if (warning) {
+    delete warning.dataset.ifty210StorageFailure;
     const detail = document.createElement('div'); detail.textContent = ifty243CloudErrorText(error); warning.appendChild(detail);
-    const retry = document.createElement('button'); retry.textContent = '再同期'; retry.style.cssText='margin-top:8px;padding:8px 14px;border:1px solid #fbbf24;border-radius:8px;background:#78350f;color:white;'; retry.onclick=window.ifty243RetryCloud; warning.appendChild(retry);
+    const actions=document.createElement('div'); actions.style.cssText='display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;';
+    const buttons=[['再同期',window.ifty243RetryCloud],['今のデータを書き出す',()=>window.exportIftyBackupFile()]];
+    if(ifty210FailedLocalWrites.size) buttons.push(['端末保存を再試行',()=>window.ifty245RetryLocalSave()]);
+    for(const [label,handler] of buttons){const btn=document.createElement('button');btn.type='button';btn.textContent=label;btn.style.cssText='padding:9px 14px;border:1px solid #fbbf24;border-radius:8px;background:#78350f;color:white;-webkit-text-fill-color:white;';btn.onclick=handler;actions.appendChild(btn);}
+    warning.appendChild(actions);
   }
 }
-window.ifty243RetryCloud = function() {
+window.ifty243RetryCloud = async function() {
   if (ifty243IsHeld()) { window.openIftyRecoveryCenter(); return; }
+  if (ifty210CloudLoadInFlight || iftyCloudSyncInFlight) { alert('同期処理中です。完了後に再試行してください。'); return; }
+  if (!iftyAccount || !iftySessionToken || !isIftyOnline() || ifty210CorruptLocalData) { alert('ログイン状態、通信接続、端末保存状態を確認してください。'); return; }
   ifty243CancelRetry(); ifty243RetryCount = 0;
-  syncIftyCloudAfterLogin().catch(e=>{ifty243ShowCloudFailure('クラウド確認に失敗しました。',e);ifty243ScheduleRetry(e);});
+  const btn=document.getElementById('ifty210DataWarning')?.querySelector('button');
+  if(btn){btn.disabled=true;btn.textContent='確認中…';}
+  try { await syncIftyCloudAfterLogin(); } catch (_) { /* sync reports the original phase and schedules eligible retry. */ }
+  finally { if(btn && btn.isConnected){btn.disabled=false;btn.textContent='再同期';} }
 };
 function queueIftyCloudSave(reason = '変更') {
   if (!iftyCloudSaveEnabled || iftyCloudApplyingRemote || !iftyAccount || !iftySessionToken) return;
   markIftyCloudDirty();
   if (ifty243IsHeld()) { ifty243ShowHoldStatus(); return; }
-  if (ifty210CorruptLocalData || ifty243RetryTimer) return;
+  if (ifty210CorruptLocalData || ifty243RetryTimer || ifty248BlockedToken === iftySessionToken) return;
 
   if (!isIftyOnline()) {
     setIftyCloudStatus('☁️ オフライン：端末に一時保存', 'offline');
@@ -16277,13 +16356,13 @@ async function resolveIftyCloudConflict(conflictState) {
   const remotePayload = conflictState && conflictState.payload;
   if (remoteRevision && (!remotePayload || !Array.isArray(remotePayload.folders))) throw new Error('クラウドの競合データが不正です。上書きしません。');
   const conflictUser = currentUser, conflictToken = iftySessionToken;
+  if(remoteRevision) ifty248ValidateCloudPayload(remotePayload);
   const startSerial = iftyCloudChangeSerial;
   try {
     const backup = await createIftyRecoverySnapshot('クラウド競合前の端末保存', { force: true, kind: 'MANUAL' });
     if (!backup) throw new Error('バックアップなし');
   } catch (error) {
-    ifty210ShowDataWarning('競合時のバックアップに失敗したため、自動上書きを停止しました。');
-    return;
+    throw ifty248CloudException('CLOUD_BACKUP_FAILED','競合時のバックアップ',0,{retryable:false});
   }
   // Do not act on a state that became stale while the backup was running.
   if (conflictUser !== currentUser || conflictToken !== iftySessionToken || ifty243IsHeld()) return;
@@ -16294,15 +16373,17 @@ async function resolveIftyCloudConflict(conflictState) {
   }
   const useCloud = confirm('別の端末で更新されたクラウドセーブを検出しました。\n\nOK：クラウド版をこの端末へ読み込む\nキャンセル：この端末版をクラウドへ保存する\n\n現在の端末データは復元用バックアップへ保存しました。');
   if (useCloud) {
-    if (!await ifty210AuthorizeRemoteReplacement(remotePayload || {}, '同期競合')) return;
+    if (ifty210FailedLocalWrites.size) throw ifty248CloudException('CLOUD_LOCAL_SAVE_FAILED','競合時のデータ保護',0,{retryable:false});
+    if (!await ifty210AuthorizeRemoteReplacement(remotePayload || {}, '同期競合')) { ifty248BlockedToken=conflictToken; return; }
     if (conflictUser !== currentUser || conflictToken !== iftySessionToken || ifty243IsHeld()) return;
     if (startSerial !== iftyCloudChangeSerial) {
       iftyCloudSyncQueued = true;
       return;
     }
     await applyIftyCloudPayload(remotePayload || {}, { mergeOrders: false });
+    if (ifty210FailedLocalWrites.size) throw ifty248CloudException('CLOUD_LOCAL_SAVE_FAILED','競合データの端末反映',0,{retryable:false});
     iftyCloudRevision = remoteRevision;
-    localStorage.setItem(getIftyCloudRevisionKey(), String(iftyCloudRevision));
+    ifty248WriteCloudMeta(getIftyCloudRevisionKey(), String(iftyCloudRevision));
     localStorage.removeItem(getIftyCloudDirtyKey());
     ifty210ClearResolvedWarning();
     setIftyCloudStatus('☁️ 同期済み', 'ok');
@@ -16321,13 +16402,13 @@ async function resolveIftyCloudConflict(conflictState) {
   if (conflictUser !== currentUser || conflictToken !== iftySessionToken) return;
   ifty243CancelRetry(); ifty243RetryCount = 0;
   iftyCloudRevision = Number(forced.revision || remoteRevision + 1);
-  localStorage.setItem(getIftyCloudRevisionKey(), String(iftyCloudRevision));
+  ifty248WriteCloudMeta(getIftyCloudRevisionKey(), String(iftyCloudRevision));
   if (sentSerial === iftyCloudChangeSerial) {
     localStorage.removeItem(getIftyCloudDirtyKey());
     ifty210ClearResolvedWarning();
     setIftyCloudStatus('☁️ 同期済み', 'ok');
   } else {
-    localStorage.setItem(getIftyCloudDirtyKey(), '1');
+    ifty248WriteCloudMeta(getIftyCloudDirtyKey(), '1');
     iftyCloudSyncQueued = true;
     setIftyCloudStatus('☁️ 追加変更の保存待ち', 'offline');
   }
@@ -16336,6 +16417,7 @@ async function resolveIftyCloudConflict(conflictState) {
 async function flushIftyCloudSave(options = {}) {
   if (!iftyCloudSaveEnabled || !iftyAccount || !iftySessionToken || ifty210CorruptLocalData) return;
   if (ifty243IsHeld()) { ifty243ShowHoldStatus(); return; }
+  if (ifty248BlockedToken === iftySessionToken && !options.fromCloudLoad) return;
   if (ifty210CloudLoadInFlight && !options.fromCloudLoad) {
     iftyCloudSyncQueued = true;
     return;
@@ -16356,9 +16438,11 @@ async function flushIftyCloudSave(options = {}) {
   const sentSerial = iftyCloudChangeSerial;
   const sendingUser = currentUser;
   const sendingToken = iftySessionToken;
+  let phase='保存データの作成';
   setIftyCloudStatus('☁️ 保存中…');
   try {
     const sentPayload = captureIftyCloudPayload();
+    phase='クラウド保存';
     const data = await iftyAccountApi('cloud_save', {
       token: sendingToken,
       expectedRevision: iftyCloudRevision,
@@ -16368,14 +16452,15 @@ async function flushIftyCloudSave(options = {}) {
     // Account may have changed during the await.
     if (sendingUser !== currentUser || sendingToken !== iftySessionToken) return;
     ifty243CancelRetry(); ifty243RetryCount = 0;
+    phase='端末の同期情報保存';
     iftyCloudRevision = Number(data.revision || iftyCloudRevision + 1);
-    localStorage.setItem(getIftyCloudRevisionKey(), String(iftyCloudRevision));
+    ifty248WriteCloudMeta(getIftyCloudRevisionKey(), String(iftyCloudRevision));
     if (sentSerial === iftyCloudChangeSerial && !iftyCloudSyncQueued) {
       localStorage.removeItem(getIftyCloudDirtyKey());
       ifty210ClearResolvedWarning();
       if (!ifty210FailedLocalWrites.size) setIftyCloudStatus('☁️ 同期済み', 'ok');
     } else {
-      localStorage.setItem(getIftyCloudDirtyKey(), '1');
+      ifty248WriteCloudMeta(getIftyCloudDirtyKey(), '1');
       iftyCloudSyncQueued = true;
       setIftyCloudStatus('☁️ 追加変更の保存待ち', 'offline');
     }
@@ -16383,14 +16468,16 @@ async function flushIftyCloudSave(options = {}) {
     if (sendingUser !== currentUser || sendingToken !== iftySessionToken) return;
     failed = true;
     iftyCloudSyncQueued = false;
+    if (!error.ifty248Phase) { error.ifty248Phase=phase; error.data={...(error.data||{}),retryable:false}; }
     if (error.status === 409 && error.data && error.data.state) {
-      try { await resolveIftyCloudConflict(error.data.state); failed = false; } catch (conflictError) { markIftyCloudDirty(); ifty243ShowCloudFailure('競合の解決に失敗しました。',conflictError); ifty243ScheduleRetry(conflictError); }
+      try { await resolveIftyCloudConflict(error.data.state); failed = false; } catch (conflictError) { ifty248BlockedToken=sendingToken; markIftyCloudDirty(); if (!conflictError.ifty248Phase) conflictError.ifty248Phase='競合の解決'; ifty243ShowCloudFailure('競合の解決に失敗しました。',conflictError); ifty243ScheduleRetry(conflictError); throw conflictError; }
     } else if (error.status === 401) {
       setIftyCloudStatus('☁️ ログイン期限切れ', 'error');
       alert(ifty216T("IFTYアカウントのログイン期限が切れました。もう一度ログインしてください。端末内のデータは削除しません。","Your IFTY session has expired. Sign in again. Local data will not be deleted."));
       clearIftyAccountSession();
       renderIftyAccountLanding('ログインし直してください。');
     } else {
+      ifty248BlockedToken=sendingToken;
       markIftyCloudDirty();
       const permanent = error.status === 413;
       setIftyCloudStatus(permanent ? '☁️ 容量上限で未同期' : '☁️ 保存失敗・未同期', 'error');
@@ -16402,7 +16489,7 @@ async function flushIftyCloudSave(options = {}) {
     }
   } finally {
     iftyCloudSyncInFlight = false;
-    if (!failed && iftyCloudSyncQueued && !ifty243RetryTimer && !ifty243IsHeld() && sendingUser === currentUser && sendingToken === iftySessionToken) {
+    if (!failed && iftyCloudSyncQueued && !ifty243RetryTimer && !ifty243IsHeld() && ifty248BlockedToken !== sendingToken && sendingUser === currentUser && sendingToken === iftySessionToken) {
       iftyCloudSyncQueued = false;
       setTimeout(() => flushIftyCloudSave().catch(error => console.warn('IFTY再保存エラー:', error)), 200);
     }
@@ -16424,12 +16511,15 @@ async function syncIftyCloudAfterLogin() {
   const syncSerial = iftyCloudChangeSerial;
   const syncUser = currentUser;
   const syncToken = iftySessionToken;
+  let phase = '端末の同期情報読み込み';
   try {
     setIftyCloudStatus('☁️ クラウド確認中…');
     const localRevision = Number(localStorage.getItem(getIftyCloudRevisionKey()) || 0);
+    phase = 'クラウド読み込み';
     const cloud = await iftyAccountApi('cloud_load', { token: syncToken });
-    if (cloud.exists && (!cloud.payload || !Array.isArray(cloud.payload.folders))) throw new Error('クラウド保存データの形式が不正です。上書きしません。');
     if (syncUser !== currentUser || syncToken !== iftySessionToken) return;
+    ifty248BlockedToken = null;
+    phase = '端末とクラウドの差分確認';
     const localDirty = localStorage.getItem(getIftyCloudDirtyKey()) === '1' || syncSerial !== iftyCloudChangeSerial;
 
     if (cloud.exists) {
@@ -16446,15 +16536,20 @@ async function syncIftyCloudAfterLogin() {
 
       // A clean flag alone is not enough: older versions could lose it while
       // saving. Never silently remove items which only exist on this device.
-      if (!await ifty210AuthorizeRemoteReplacement(cloud.payload || {}, 'ログイン時のクラウド読み込み')) return;
+      phase = '上書き前のデータ保護';
+      if (ifty210FailedLocalWrites.size) throw ifty248CloudException('CLOUD_LOCAL_SAVE_FAILED',phase,0,{retryable:false});
+      if (!await ifty210AuthorizeRemoteReplacement(cloud.payload || {}, 'ログイン時のクラウド読み込み')) { ifty248BlockedToken=syncToken; return; }
       if (syncUser !== currentUser || syncToken !== iftySessionToken || ifty243IsHeld()) return;
       if (syncSerial !== iftyCloudChangeSerial) {
         setIftyCloudStatus('☁️ 端末の新しい変更を保護中', 'offline');
         return;
       }
-      iftyCloudRevision = remoteRevision;
+      phase = '端末へのデータ反映';
       const applyResult = await applyIftyCloudPayload(cloud.payload || {});
-      localStorage.setItem(getIftyCloudRevisionKey(), String(iftyCloudRevision));
+      if (ifty210FailedLocalWrites.size) throw ifty248CloudException('CLOUD_LOCAL_SAVE_FAILED',phase,0,{retryable:false});
+      phase = '端末の同期情報保存';
+      ifty248WriteCloudMeta(getIftyCloudRevisionKey(), String(remoteRevision));
+      iftyCloudRevision = remoteRevision;
 
       if (applyResult && (applyResult.orderMergeChangedRemote || applyResult.visualMergeChangedRemote)) {
         markIftyCloudDirty();
@@ -16468,6 +16563,7 @@ async function syncIftyCloudAfterLogin() {
       return;
     }
 
+    phase = '初回クラウド保存準備';
     let initialPayload = captureIftyCloudPayload();
     if (!hasMeaningfulIftyPayload(initialPayload)) {
       const legacy = readIftyLocalPayloadForUser('default_user');
@@ -16479,15 +16575,20 @@ async function syncIftyCloudAfterLogin() {
     }
 
     iftyCloudRevision = 0;
-    localStorage.setItem(getIftyCloudRevisionKey(), '0');
+    ifty248WriteCloudMeta(getIftyCloudRevisionKey(), '0');
     markIftyCloudDirty();
     await flushIftyCloudSave({ fromCloudLoad: true });
   } catch (error) {
-    if (syncUser === currentUser && syncToken === iftySessionToken) { iftyCloudSyncQueued = false; ifty243ShowCloudFailure('クラウド確認・同期に失敗しました。',error); ifty243ScheduleRetry(error); }
+    if (syncUser === currentUser && syncToken === iftySessionToken) {
+      ifty248BlockedToken=syncToken; iftyCloudSyncQueued = false;
+      if (iftyCloudSaveTimer) clearTimeout(iftyCloudSaveTimer); iftyCloudSaveTimer=null;
+      if (!error.ifty248Phase) { error.ifty248Phase=phase; error.data={...(error.data||{}),retryable:false}; }
+      ifty243ShowCloudFailure('クラウド確認・同期に失敗しました。自動上書きを保留しています。',error); ifty243ScheduleRetry(error);
+    }
     throw error;
   } finally {
     ifty210CloudLoadInFlight = false;
-    if (iftyCloudSyncQueued && !ifty243RetryTimer && !ifty243IsHeld() && iftyAccount && iftySessionToken && !iftyCloudSyncInFlight) {
+    if (iftyCloudSyncQueued && !ifty243RetryTimer && !ifty243IsHeld() && iftyAccount && iftySessionToken && ifty248BlockedToken !== iftySessionToken && !iftyCloudSyncInFlight) {
       iftyCloudSyncQueued = false;
       if (localStorage.getItem(getIftyCloudDirtyKey()) === '1') {
         setTimeout(() => flushIftyCloudSave().catch(error => console.warn('IFTY再保存エラー:', error)), 200);
@@ -35987,6 +36088,7 @@ window.ifty197StartTruthPart=function(setId,count){
       case 'conversation':route=()=>window.openIftyConversation?.();break;
       case 'writing217':route=()=>window.openIftyWriting217?.();break;
       case 'text224':route=()=>window.openIftyText224?.();break;
+      case 'external247':route=()=>window.openIftyExternal247?.();break;
       case 'places':route=()=>window.openIftyPlaces?.();break;
     }
     if(!route)return false;
@@ -37332,4 +37434,139 @@ window.ifty227Inbox=async function(){const who=ifty227Identity();iftyShowShareDi
  // Drop photos/audio and pending results when leaving the tool or changing account.
  let wasOpen=false;function observe(){const open=!!root();if(state&&owner!==identity()){reset();if(open)openIftyHome();}else if(wasOpen&&!open&&state){reset();}wasOpen=open;}
  function install(){if(document.body)new MutationObserver(observe).observe(document.body,{childList:true,subtree:true});}if(document.body)install();else document.addEventListener('DOMContentLoaded',install,{once:true});window.addEventListener('pagehide',()=>{if(state)reset();});
+})();
+
+// STEP247: External AI import. No model calls, remote fetches or external scripts.
+(function ifty247ExternalImport(){
+ const str='', arr=[''], aliases={aliases:arr,alternateSpellings:arr,descriptiveNames:arr};
+ const specs={
+  ENGLISH:{label:'LANGUAGES / 言語・語彙',module:null,key:'word',required:['word','meanings'],schema:{word:str,meanings:arr,language:str,languageCode:str,pronunciation:str,partOfSpeech:str,transitivity:str,countability:str,details:str,examples:[{en:str,ja:str}],derivatives:arr,forms:{past:str,pastParticiple:str,ing:str,thirdPerson:str},...aliases}},
+  'SOCIAL STUDIES':{label:'SOCIAL STUDIES / 社会',module:'socialStudies',key:'title',required:['title','memoryText'],schema:{title:str,topic:str,memoryText:str,summary:str,who:str,when:str,where:str,what:str,why:str,how:str,keyPoints:arr,subjects:arr,...aliases}},
+  SCIENCE:{label:'SCIENCE / 理科',module:'science',key:'title',required:['title','memoryText'],schema:{title:str,topic:str,memoryText:str,summary:str,formula:str,unit:str,conditions:str,who:str,when:str,where:str,what:str,why:str,how:str,keyPoints:arr,subjects:arr,...aliases}},
+  ANCIENT:{label:'ANCIENT / 古文',module:'ancient',key:'word',required:['word','meanings'],schema:{word:str,reading:str,partOfSpeech:str,meanings:arr,modernCaution:str,usage:str,keyPoints:arr,relatedWords:arr,examples:[{classical:str,modern:str}],grammar:{applicable:false,category:str,conjugationClass:str,connection:str,forms:{mizen:arr,renyo:arr,shushi:arr,rentai:arr,izen:arr,meirei:arr},grammaticalMeanings:arr,identificationPoints:arr,notes:arr},...aliases}},
+  KANBUN:{label:'KANBUN / 漢文',module:'kanbun',key:'originalText',required:['originalText','translation'],schema:{title:str,originalText:str,kundoku:str,translation:str,phrases:[{term:str,meaning:str}],grammarPoints:arr,keyPoints:arr,examples:[{original:str,kundoku:str,translation:str,point:str}],...aliases}},
+  KANJI:{label:'KANJI / 漢字',module:'kanji',key:'term',required:['term','readings','meanings'],schema:{term:str,kind:str,readings:arr,meanings:arr,explanation:str,synonyms:arr,sameMeaning:arr,antonyms:arr,notes:str,...aliases}},
+  OTHERS:{label:'OTHERS / その他',module:'others',key:'title',required:['title','memoryText'],schema:{title:str,topic:str,memoryText:str,keyPoints:arr,tags:arr,...aliases}},
+  'BASIC SENTENCES':{label:'BASIC SENTENCES / 基本文',module:'basicSentences',flat:'items',key:'en',required:['en','ja'],schema:{en:str,ja:str,note:str,...aliases}},
+  YEARS:{label:'YEARS / 年号',module:'years',flat:'entries',key:'year',required:['year','era','exactEvents'],schema:{year:0,era:str,periodLabel:str,exactEvents:[{subject:str,title:str,memoryText:str}],nearbyEvents:[{subject:str,title:str,memoryText:str,year:0,era:str}],note:str,mnemonic:str,...aliases}},
+  'READ ALOUD':{label:'READ ALOUD / 音読教材',module:'readAloud',key:'title',required:['title','source'],schema:{title:str,source:str,slash:str,lang:str}}
+ };
+ const tag='IFTY_EXTERNAL_AI', own=(v,k)=>Object.prototype.hasOwnProperty.call(v,k);
+ const by=id=>document.getElementById(id), t=(ja,en)=>ifty216T(ja,en);
+ const ident=()=>JSON.stringify([String(currentUser||''),String(iftySessionToken||'')]);
+ function clean(value,shape,path){
+  if(typeof shape==='string'){
+   if(typeof value!=='string'||value.length>12000||/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(value)||/<\s*[!?/a-zA-Z][^>]*>/.test(value))throw Error(path+'：文字列または許可されないHTML');
+   return /\.(source|slash)$/.test(path)?value:value.trim();
+  }
+  if(typeof shape==='number'){if(!Number.isInteger(value)||value<1||value>100000)throw Error(path+'：正の整数が必要です');return value;}
+  if(typeof shape==='boolean'){if(typeof value!=='boolean')throw Error(path+'：true/false が必要です');return value;}
+  if(Array.isArray(shape)){if(!Array.isArray(value)||value.length>50)throw Error(path+'：配列（最大50件）が必要です');return value.map((x,i)=>clean(x,shape[0],path+'['+(i+1)+']'));}
+  if(!value||typeof value!=='object'||Array.isArray(value))throw Error(path+'：オブジェクトが必要です');
+  const out={};for(const k of Object.keys(shape))if(own(value,k))out[k]=clean(value[k],shape[k],path+'.'+k);
+  return out;
+ }
+ function present(v){return Array.isArray(v)?v.length>0&&v.every(x=>typeof x!=='string'||!!x.trim()):typeof v==='string'?!!v.trim():typeof v==='number'&&v>0;}
+ function parse(raw,subject){
+  if(!specs[subject])throw Error('教科が不正です');
+  if(typeof raw!=='string'||raw.length>1000000)throw Error('入力は100万文字以下にしてください');
+  const text=raw.trim().replace(/^```(?:json)?\s*\n/i,'').replace(/\n\s*```$/,'').trim();
+  let p;try{p=JSON.parse(text);}catch(_){throw Error('JSONが正しくありません。説明文を含めず、JSON全体を貼り付けてください。');}
+  if(!p||p.type!==tag||p.version!==1||p.subject!==subject||!Array.isArray(p.records)||!p.records.length||p.records.length>100)throw Error('教科・形式・件数を確認してください（1〜100件）。');
+  const s=specs[subject];return p.records.map((row,i)=>{
+   const n=i+1,x=clean(row,s.schema,'教材'+n);
+   for(const k of s.required)if(!present(x[k]))throw Error('教材'+n+'：必須項目 '+k+' がありません');
+   if(subject==='YEARS'){
+    if(!['CE','BCE'].includes(x.era)||x.exactEvents.some(e=>!e.title||!['WORLD_HISTORY','JAPANESE_HISTORY'].includes(e.subject)))throw Error('教材'+n+'：年号・出来事の形式が不正です');
+    if((x.nearbyEvents||[]).some(e=>!e.title||!e.year||!['CE','BCE'].includes(e.era)||!['WORLD_HISTORY','JAPANESE_HISTORY'].includes(e.subject)))throw Error('教材'+n+'：関連年号の形式が不正です');
+   }
+   if(subject==='ENGLISH'&&(x.examples||[]).some(e=>!e.en||!e.ja))throw Error('教材'+n+'：例文と和訳をセットで指定してください');
+   if(subject==='SOCIAL STUDIES'&&x.subjects?.some(k=>!IFTY_SOCIAL_SUBJECT_KEYS.includes(k)))throw Error('教材'+n+'：社会の分野コードが不正です');
+   if(subject==='SCIENCE'&&x.subjects?.some(k=>!IFTY_SCIENCE_SUBJECT_KEYS.includes(k)))throw Error('教材'+n+'：理科の分野コードが不正です');
+   if(subject==='READ ALOUD'){
+    if(x.title.length>100)throw Error('音読教材のタイトルは100文字以下です');
+    if(x.source.length>6000)throw Error('音読原文は6000文字以下です');
+    if(x.slash&&x.slash.replace(/\s+\/\s+/gu,' ').replace(/\s/gu,'')!==x.source.replace(/\s/gu,''))throw Error('教材'+n+'：スラッシュ版が原文と一致しません。語句を変更しないでください。');
+    if(x.lang&&!['en-GB','en-US','ja-JP','fr-FR','de-DE'].includes(x.lang))throw Error('音読の言語コードが不正です');
+   }
+   return x;
+  });
+ }
+ function promptFor(subject,task,order){
+  const s=specs[subject];if(!s||!task.trim())throw Error('生成する教材・範囲を入力してください');
+  let rules='各教材は独立した1レコード。必須項目 '+s.required.join(', ')+' を空にしない。該当しない任意項目は省略。配列の例は形式見本であり空文字を出力しない。正確性を優先し、確信のない内容は捏造しない。学習者向けの自然な日本語で解説。ID・学習履歴・HTML・画像・音声を含めない。最大100件。';
+  if(subject==='ENGLISH')rules+=' 意味は日本語の語義ごとに配列化。IPAはpronunciation。品詞・自他・可算性・語法・ニュアンスの違い・自然な例文とその和訳を記載する。';
+  if(subject==='SOCIAL STUDIES')rules+=' subjectsは '+IFTY_SOCIAL_SUBJECT_KEYS.join(', ')+' から選ぶ。';
+  if(subject==='SCIENCE')rules+=' subjectsは '+IFTY_SCIENCE_SUBJECT_KEYS.join(', ')+' から選ぶ。';
+  if(subject==='YEARS')rules+=' yearは正の整数、eraはCEまたはBCE。exactEventsのsubjectはWORLD_HISTORYまたはJAPANESE_HISTORY。nearbyEventsはyearとeraも必要。';
+  if(subject==='READ ALOUD')rules+=' sourceは提供された原文をそのまま保持し、slashには単語を変更せず空白で挟んだ / を挿入する。言語langはen-GB/en-US/ja-JP/fr-FR/de-DEのいずれか。';
+  return 'IFTYの学習教材を作成してください。出力は以下の構造の有効なJSONのみ。Markdownのコードフェンス、前置き、後書きは禁止。\n'+rules+'\n\n教材の指定：\n'+task+'\n\n追加の指示：\n'+(order.trim()||'なし')+'\n\nJSONの構造（空欄は実際の値に置き換える）：\n'+JSON.stringify({type:tag,version:1,subject,records:[s.schema]},null,2);
+ }
+ function list(subject){const s=specs[subject];if(!s.module)return folders;if(subject==='READ ALOUD')return ifty227Library().folders;return practiceData?.modules?.[s.module]?.folders||[];}
+ function label(subject,x){return subject==='YEARS'?`${x.era} ${x.year}：${(x.exactEvents||[]).map(e=>e.title).join(' / ')}`:String(x[specs[subject].key]||'');}
+ function key(subject,x){return subject==='YEARS'?`${x.era}:${x.year}`:subject==='READ ALOUD'?String(x.source).trim().replace(/\s+/g,' '):label(subject,x).normalize('NFKC').trim().replace(/\s+/g,' ').toLowerCase();}
+ function entries(subject,f){const s=specs[subject];if(!f)return [];return !s.module?f.words||[]:s.flat?(practiceData.modules[s.module][s.flat]||[]).filter(x=>String(x.folderId)===String(f.id)):f.items||[];}
+ function make(subject,x,fid,index){
+  const obj={...x,id:makeId('external247'),mastery:'unfixed',createdAt:Date.now(),updatedAt:Date.now()};
+  switch(subject){
+   case 'ENGLISH':{const w={id:obj.id,word:x.word,meanings:[],examples:[],details:'',mastery:'unfixed'};applyWordData(w,x);w.generationMeta={subject:'ENGLISH',source:'external-ai',generatedAt:Date.now()};return w;}
+   case 'SOCIAL STUDIES':return normalizeIftySocialItem({...obj,source:'EXTERNAL AI'});
+   case 'SCIENCE':return normalizeIftyScienceItem({...obj,source:'EXTERNAL AI'});
+   case 'ANCIENT':return normalizeIftyAncientItem({...obj,source:'EXTERNAL AI'});
+   case 'KANBUN':return normalizeIftyKanbunItem({...obj,source:'EXTERNAL AI'});
+   case 'KANJI':return normalizeIftyKanjiItem({...obj,source:'EXTERNAL AI'});
+   case 'OTHERS':return normalizeIftyOthersItem({...obj,source:'EXTERNAL AI'});
+   case 'BASIC SENTENCES':return normalizeIftyBasicSentenceItem({...obj,folderId:fid,order:index,source:{type:'external-ai'}});
+   case 'YEARS':return normalizeIftyYearEntry({...obj,folderId:fid,order:index,source:'EXTERNAL AI'});
+   case 'READ ALOUD':return {...ifty227CleanRecord({...x,slash:x.slash||''}),id:ifty227MakeId(),updatedAt:Date.now()};
+  }
+ }
+ function plan(subject,rows,destination,name){
+  const all=list(subject),f=destination==='new'?null:all.find(x=>String(x.id)===destination);
+  if(destination!=='new'&&!f)throw Error('追加先が見つかりません');
+  if(!f&&(!name.trim()||name.trim().length>80||/[\u0000-\u001f<>]/.test(name)))throw Error('新規フォルダ名は1〜80文字です');
+  if(!f&&all.some(x=>String(x.name).trim()===name.trim()))throw Error('同名フォルダがあります。既存フォルダを選んでください');
+  const old=entries(subject,f),seen=new Set(old.map(x=>key(subject,x))),add=[],duplicates=[];
+  for(const x of rows){const k=key(subject,x);if(seen.has(k)){duplicates.push(label(subject,x));continue;}seen.add(k);add.push(x);}
+  return {f,add,duplicates,name:f?f.name:name.trim(),old};
+ }
+ function commit(subject,rows,destination,name){
+  if(!currentUser||ifty210CorruptLocalData)throw Error('ログイン状態または保存データを確認してください');
+  const p=plan(subject,rows,destination,name);if(!p.add.length)return {added:0,duplicates:p.duplicates.length,saved:true};
+  const s=specs[subject],fid=p.f?.id||makeId('external247folder'),start=p.old.reduce((n,x)=>Math.max(n,Number(x.order)||0),-1)+1;
+  const values=p.add.map((x,i)=>make(subject,x,fid,start+i));if(values.some(x=>!x))throw Error('教材変換に失敗しました');
+  if(subject==='READ ALOUD'){
+   recordUndoState('外部AI教材取り込み');ifty227Commit(all=>{const f=all.find(x=>x.id===fid);if(f)f.items.push(...values);else all.push({id:fid,name:p.name,items:values,createdAt:Date.now(),updatedAt:Date.now()});});return {added:values.length,duplicates:p.duplicates.length,saved:true};
+  }
+  const all=list(subject);if(s.module&&!practiceData.modules[s.module])throw Error('教科の保存領域がありません');
+  recordUndoState('外部AI教材取り込み');
+  const f=p.f||{id:fid,name:p.name,collapsed:false,theme:'',order:all.length,createdAt:Date.now(),...(!s.module?{words:[]}:s.flat?{}:{items:[]})};
+  if(!p.f){if(subject==='SOCIAL STUDIES'||subject==='SCIENCE')f.subjects=[...new Set(values.flatMap(x=>x.subjects||[]))];all.push(f);}
+  if(s.flat)practiceData.modules[s.module][s.flat].push(...values);else (s.module?f.items:f.words).push(...values);
+  const saved=(s.module?savePracticeData():saveUserData())!==false;
+  return {added:values.length,duplicates:p.duplicates.length,saved};
+ }
+ function render(){
+  if(!currentUser){alert(t('ログインしてください。','Please sign in.'));return;}
+  const who=ident();let preview=null,applied=false;
+  showIftyHubContent(`<section id="ifty247Page" class="ifty204-shell"><style>#ifty247Page{max-width:900px;margin:auto;color:inherit}#ifty247Page .x247panel{background:#17263a;color:#f1f5f9;border:1px solid #64748b;border-radius:12px;padding:14px;margin:12px 0;min-width:0}#ifty247Page label{display:block;font-weight:700;margin:12px 0 5px}#ifty247Page textarea,#ifty247Page select,#ifty247Page input{box-sizing:border-box;width:100%;min-width:0;background:#0f172a;color:#f8fafc;border:1px solid #94a3b8;border-radius:8px;padding:10px;font-size:16px}#ifty247Page textarea{resize:vertical}#ifty247Page button{background:#075985;color:white;border:1px solid #7dd3fc;border-radius:8px;padding:12px;font-size:15px;cursor:pointer;white-space:normal}#ifty247Page button:disabled{opacity:.45;cursor:default}#ifty247Page .x247row{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0}#ifty247Page .x247row button{flex:1 1 150px}#ifty247Page pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px}#ifty247Page #x247Status{white-space:pre-wrap;overflow-wrap:anywhere;margin:10px 0}</style><div class="ifty204-header"><h1>外部AI教材生成 / EXTERNAL AI IMPORT</h1><button id="x247Back" type="button">HOME</button></div><div class="x247panel"><p>外部AIで教材を生成し、IFTYに取り込む。ALLIAのAI通信は発生しません。外部AIの利用条件と利用枠は各サービスに従ってください。個人情報や非公開の学習データは送らないでください。</p><label for="x247Subject">教科</label><select id="x247Subject"></select><label for="x247Task">1. 教材・範囲（単語リストなど）</label><textarea id="x247Task" rows="5" placeholder="pertinent, engender など"></textarea><label for="x247Order">追加の指示（任意）</label><textarea id="x247Order" rows="2" placeholder="イギリス英語、難関大学向けなど"></textarea><div class="x247row"><button id="x247Generate" type="button">専用プロンプトを作成</button><button id="x247Copy" type="button">コピー</button></div><textarea id="x247Prompt" rows="5" readonly placeholder="外部AIに送るプロンプト"></textarea><div id="x247PromptStatus" role="status" aria-live="polite"></div></div><div class="x247panel"><label for="x247Json">2. 外部AIの回答を貼り付け</label><textarea id="x247Json" rows="7" placeholder="JSONを全文貼り付け"></textarea><label for="x247Dest">3. 保存先</label><select id="x247Dest"></select><div id="x247NameRow"><label for="x247Name">新規フォルダ名</label><input id="x247Name" maxlength="80" placeholder="外部AI教材"></div><div class="x247row"><button id="x247Check" type="button">内容を確認</button><button id="x247Apply" type="button" disabled>確認した教材を登録</button></div><div id="x247Status" role="status" aria-live="polite"></div><div id="x247Preview"></div></div></section>`,'external247');
+  const el=by('x247Subject');if(!el)return;const status=by('x247Status'),out=by('x247Preview'),apply=by('x247Apply');
+  const msg=(s,error=false)=>{status.textContent=s;status.style.color=error?'#fca5a5':'#bbf7d0';};
+  const promptMsg=(s,error=false)=>{const node=by('x247PromptStatus');node.textContent=s;node.style.color=error?'#fca5a5':'#bbf7d0';};
+  const safe=()=>{if(ident()!==who||!by('ifty247Page'))throw Error('ログインまたは画面が変わりました。開き直してください。');};
+  function invalidate(){preview=null;applied=false;apply.disabled=true;out.replaceChildren();msg('');}
+  function dest(){const d=by('x247Dest');d.replaceChildren(new Option('新しいフォルダ','new'),...list(el.value).map(f=>new Option(String(f.name),String(f.id))));by('x247NameRow').hidden=false;}
+  for(const [k,s] of Object.entries(specs))el.append(new Option(s.label,k));
+  el.value='ENGLISH';dest();
+  el.onchange=()=>{invalidate();dest();by('x247Prompt').value='';};
+  by('x247Dest').onchange=()=>{invalidate();by('x247NameRow').hidden=by('x247Dest').value!=='new';};
+  for(const id of ['x247Json','x247Name'])by(id).oninput=invalidate;
+  for(const id of ['x247Task','x247Order'])by(id).oninput=()=>{by('x247Prompt').value='';};
+  by('x247Back').onclick=()=>openIftyHome();
+  by('x247Generate').onclick=()=>{try{safe();by('x247Prompt').value=promptFor(el.value,by('x247Task').value,by('x247Order').value);promptMsg('プロンプトを作成しました。利用できる外部AIに貼り付けてください。');}catch(e){promptMsg(e.message,true);}};
+  by('x247Copy').onclick=async()=>{try{safe();const p=by('x247Prompt');if(!p.value)throw Error('先にプロンプトを作成してください');try{await navigator.clipboard.writeText(p.value);promptMsg('コピーしました');}catch(_){p.focus();p.select();promptMsg('選択した文章を端末のコピー操作でコピーしてください');}}catch(e){promptMsg(e.message,true);}};
+  by('x247Check').onclick=()=>{invalidate();try{safe();const subject=el.value,raw=by('x247Json').value,d=by('x247Dest').value,name=by('x247Name').value,rows=parse(raw,subject),p=plan(subject,rows,d,name);preview={subject,raw,d,name,rows,signature:JSON.stringify([p.add,p.duplicates,p.name])};const heading=document.createElement('p');heading.textContent=`保存先：${p.name} / 新規 ${p.add.length}件 / 重複スキップ ${p.duplicates.length}件`;out.append(heading);for(const x of p.add){const details=document.createElement('details'),title=document.createElement('summary'),pre=document.createElement('pre');title.textContent=label(subject,x);pre.textContent=JSON.stringify(x,null,2);details.append(title,pre);out.append(details);}if(p.duplicates.length){const dup=document.createElement('p');dup.textContent='重複：'+p.duplicates.join('、');out.append(dup);}apply.disabled=!p.add.length;msg('形式検証済み。内容の正確性は自分で確認してください。まだ保存していません。');}catch(e){msg(e.message,true);}};
+  apply.onclick=()=>{try{safe();if(!preview||applied)throw Error('先に内容を確認してください');const p=preview;if(p.subject!==el.value||p.raw!==by('x247Json').value||p.d!==by('x247Dest').value||p.name!==by('x247Name').value)throw Error('入力が変わりました。もう一度確認してください');const now=plan(p.subject,p.rows,p.d,p.name);if(JSON.stringify([now.add,now.duplicates,now.name])!==p.signature)throw Error('保存先の内容が変わりました。もう一度確認してください');if(!confirm(`${now.name} に ${now.add.length}件を追加しますか？`))return;apply.disabled=true;applied=true;const r=commit(p.subject,p.rows,p.d,p.name);preview=null;msg(r.saved?`${r.added}件を端末に登録しました（重複${r.duplicates}件）。クラウド同期は従来どおり行われます。`:`${r.added}件を画面に反映しましたが、端末保存に失敗しました。再登録せず保存警告を確認し、バックアップしてください。`,!r.saved);if(r.saved){by('x247Json').value='';out.replaceChildren();dest();const f=list(p.subject).find(x=>String(x.name)===now.name);if(f){by('x247Dest').value=String(f.id);by('x247NameRow').hidden=true;}}}catch(e){msg(e.message,true);apply.disabled=true;preview=null;}};
+ }
+ window.openIftyExternal247=render;
 })();
