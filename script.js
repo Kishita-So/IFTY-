@@ -1,3 +1,4 @@
+// IFTY STEP259: KANBUN generation/annotation consistency, AI output quality and regeneration protection.
 // IFTY STEP255: mistake journal and pre-answer reminders.
 // IFTY STEP252: bounded cloud transfers, staged commit and per-part retries.
 // IFTY STEP246: named backup slots, explicit MANUAL overwrite, automatic-save name preservation.
@@ -35,7 +36,7 @@
 // Q3 STEP111：クラス配布用UX
 // 初回ガイド / STEP表示 / 更新検知 / 不具合報告
 // ==========================================
-const IFTY_APP_STEP = 255;
+const IFTY_APP_STEP = 261;
 const IFTY_FIRST_RUN_GUIDE_VERSION = 1;
 let iftyRemoteAppStep = 0;
 let iftyUpdateCheckPromise = null;
@@ -8654,6 +8655,7 @@ window.submitIftySocialPracticeExplanation = async function() {
     });
     const data = await response.json();
     if (!response.ok) throw alliaHttpError(response, data, '社会PRACTICEの採点に失敗しました。');
+    if(typeof data?.correct!=='boolean')throw new Error(ifty216T("ALLIAの採点結果を確認できません。再試行してください。","Invalid grading result. Please retry."));
     state.grading = false;
     state.answered = true;
     state.correctLast = !!data.correct;
@@ -10800,6 +10802,9 @@ window.submitIftySciencePracticeExplanation = async function() {
           prompt: question.prompt,
           title: String(target?.title || ''),
           memoryText: String(target?.memoryText || ''),
+          formula: String(target?.formula || ''),
+          unit: String(target?.unit || ''),
+          conditions: String(target?.conditions || ''),
           requiredTerms: question.requiredTerms || [],
           referenceAnswer: question.referenceAnswer || '',
           gradingPoints: question.gradingPoints || []
@@ -10811,6 +10816,7 @@ window.submitIftySciencePracticeExplanation = async function() {
     });
     const data = await response.json();
     if (!response.ok) throw alliaHttpError(response, data, '理科PRACTICEの採点に失敗しました。');
+    if(typeof data?.correct!=='boolean')throw new Error(ifty216T("ALLIAの採点結果を確認できません。再試行してください。","Invalid grading result. Please retry."));
     state.grading = false;
     state.answered = true;
     state.correctLast = !!data.correct;
@@ -11690,9 +11696,9 @@ function detectIftyKanbunInputKind(value) {
   const raw = String(value || '').trim();
   const key = raw.replace(/[\s　]+/g, '').replace(/～/g, '〜');
   if (!key) return 'sentence';
-  if (/[ABCXYＡＢＣＸＹⓈⓄⒸⓋ〜ー━]/u.test(key)) return 'pattern';
+  if (/[ABCXYＡＢＣＸＹⓈⓄⒸⓋ〜ー━―‐‑–—−-]/u.test(key)) return 'pattern';
   if (Array.from(key).length <= 2) return 'pattern';
-  if (/^不亦.*乎(?:哉)?$/u.test(key)) return 'pattern';
+  if (/^不亦乎(?:哉)?$/u.test(key)) return 'pattern';
   if (/^未(?:〜|[ABCXYＡＢＣＸＹⓈⓄⒸⓋ━])?$/u.test(key)) return 'pattern';
   if (/^使(?:A|B|C|X|Y|Ａ|Ｂ|Ｃ|Ｘ|Ｙ|Ⓢ|Ⓞ|Ⓒ|Ⓥ|〜|ー|━){1,6}$/u.test(key)) return 'pattern';
   return 'sentence';
@@ -12505,10 +12511,12 @@ window.generateIftyKanbunItem = async function(folderId, options = {}) {
   iftyKanbunGenerationPending[folderId] = Number(iftyKanbunGenerationPending[folderId] || 0) + 1;
   const setStatus = message => { const el=document.getElementById(`iftyKanbunPending_${folderId}`); if(el){el.textContent=message || (iftyKanbunGenerationPending[folderId] ? `ALLIA生成中… ${iftyKanbunGenerationPending[folderId]}件` : ''); el.style.color=message?'#dc2626':'#7c3aed';} };
   setStatus('');
+  let failure259='';
   try {
     const response = await iftyAlliaFetch(WORKER_URL,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({type:'kanbun_generate',originalText,inputKind:detectIftyKanbunInputKind(originalText),userReturnMarks,userOkurigana,order:ifty135ThemeOrder('KANBUN',folderId)})});
     const data = await response.json().catch(()=>({}));
     if(!response.ok||data.error) throw new Error(data.error||`HTTP ${response.status}`);
+    if(typeof data.kundoku!=='string'||!data.kundoku.trim()||typeof data.translation!=='string'||!data.translation.trim())throw new Error('書き下し文または現代語訳が不足しています。');
     const latest = getIftyKanbunFolder(folderId); if(!latest)return;
     const item = normalizeIftyKanbunItem({...data,id:makeId('kanbunitem'),originalText,title:data.title||originalText.slice(0,36),source:'ALLIA',createdAt:Date.now(),updatedAt:Date.now()});
     if(!item) throw new Error('漢文データの生成に失敗しました。');
@@ -12516,14 +12524,20 @@ window.generateIftyKanbunItem = async function(folderId, options = {}) {
     if (userOkurigana.length) item.okurigana = normalizeIftyKanbunOkurigana(userOkurigana, originalText);
     if (userReturnMarks.length || userOkurigana.length) item.kuntenEditedByUser = true;
     recordUndoState('漢文追加'); latest.items.push(item); delete iftyKanbunDraftReturnMarks[String(folderId)]; savePracticeData();
-  } catch(error) { setStatus(String(error.message||error)); }
-  finally { iftyKanbunGenerationPending[folderId]=Math.max(0,Number(iftyKanbunGenerationPending[folderId]||0)-1); refreshIftyKanbunFolderDynamic(folderId); setStatus(''); }
+  } catch(error) {
+    failure259=String(error.message||error);
+    if(getIftyKanbunFolder(folderId)&&!String(iftyKanbunTextDrafts[folderId]||'').trim()&&!String(document.getElementById(`iftyKanbunText_${folderId}`)?.value||'').trim()){
+      iftyKanbunTextDrafts[folderId]=originalText; const currentInput=document.getElementById(`iftyKanbunText_${folderId}`); if(currentInput)currentInput.value=originalText;
+    }
+  }
+  finally { iftyKanbunGenerationPending[folderId]=Math.max(0,Number(iftyKanbunGenerationPending[folderId]||0)-1); refreshIftyKanbunFolderDynamic(folderId); setStatus(failure259); }
 };
 
 
 window.generateIftyKanbunExamples = async function(folderId,itemId) {
   const ref=getIftyKanbunItemById(itemId); if(!ref?.item||String(ref.folder.id)!==String(folderId))return;
   const item=ref.item; if(!ensureIftyOnline('漢文の例文生成'))return;
+  const baseline259=JSON.stringify(item);
   const button=document.getElementById(`iftyKanbunExamples_${item.id}`);
   const oldText=button?.textContent||'例文を生成'; if(button){button.disabled=true;button.textContent=ifty216T("生成中…","Generating…");button.style.opacity='.65';}
   try {
@@ -12541,9 +12555,11 @@ window.generateIftyKanbunExamples = async function(folderId,itemId) {
       order:ifty135ThemeOrder('KANBUN',folderId)
     })});
     const data=await response.json().catch(()=>({})); if(!response.ok||data.error)throw new Error(data.error||`HTTP ${response.status}`);
-    const examples=Array.isArray(data.examples)?data.examples.map(ex=>({original:String(ex?.original||'').trim(),kundoku:String(ex?.kundoku||'').trim(),translation:String(ex?.translation||'').trim(),point:String(ex?.point||'').trim()})).filter(ex=>ex.original||ex.kundoku||ex.translation||ex.point).slice(0,4):[];
+    const examples=Array.isArray(data.examples)?data.examples.map(ex=>({original:String(ex?.original||'').trim(),kundoku:String(ex?.kundoku||'').trim(),translation:String(ex?.translation||'').trim(),point:String(ex?.point||'').trim()})).filter(ex=>ex.original&&ex.kundoku&&ex.translation).slice(0,4):[];
     if(!examples.length)throw new Error('例文を生成できませんでした。');
-    recordUndoState('漢文例文追加'); item.examples=examples; item.updatedAt=Date.now(); savePracticeData(); refreshIftyKanbunFolderDynamic(folderId);
+    const latest=getIftyKanbunItemById(itemId);
+    if(!latest?.item||String(latest.folder.id)!==String(folderId)||JSON.stringify(latest.item)!==baseline259)throw new Error('生成中に漢文カードが変更されました。再試行してください。');
+    recordUndoState('漢文例文追加'); latest.item.examples=examples; latest.item.updatedAt=Date.now(); savePracticeData(); refreshIftyKanbunFolderDynamic(folderId);
   } catch(error){alert(String(error.message||error));}
   finally{const current=document.getElementById(`iftyKanbunExamples_${item.id}`);if(current){current.disabled=false;current.textContent=oldText;current.style.opacity='1';}}
 };
@@ -12553,12 +12569,17 @@ window.regenerateIftyKanbunItem = async function(folderId,itemId) {
   const item=ref.item; const regenerationRequest=await requestIftyRegeneration124(item.title||item.originalText); if(regenerationRequest===null)return; if(!ensureIftyOnline('漢文の再生成'))return;
   setIftyRegenerateButtonState(`iftyRegenKanbun_${item.id}`,true);
   try {
+    const baseline259=JSON.stringify(item);
     const preserveKunten=item.kuntenEditedByUser===true;
     const response=await iftyAlliaFetch(WORKER_URL,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({type:'kanbun_generate',originalText:item.originalText,inputKind:item.inputKind || detectIftyKanbunInputKind(item.originalText),userReturnMarks:preserveKunten?normalizeIftyKanbunReturnMarks(item.returnMarks,item.originalText):[],userOkurigana:preserveKunten?normalizeIftyKanbunOkurigana(item.okurigana,item.originalText):[],order:ifty135ThemeOrder('KANBUN',folderId),carefulRegenerate:true,regenerationRequest,previousData:{kundoku:item.kundoku,translation:item.translation,returnMarks:item.returnMarks,okurigana:item.okurigana,grammarPoints:item.grammarPoints,examples:item.examples,keyPoints:item.keyPoints}})});
     const data=await response.json().catch(()=>({})); if(!response.ok||data.error)throw new Error(data.error||`HTTP ${response.status}`);
-    recordUndoState('漢文再生成');
-    const next=normalizeIftyKanbunItem({...item,...data,...ifty140MergeNames({...item},data,item.title),originalText:item.originalText,id:item.id,source:'ALLIA',updatedAt:Date.now(),regeneratedAt:Date.now()});
-    Object.assign(item,next); savePracticeData(); refreshIftyKanbunFolderDynamic(folderId);
+    const latest=getIftyKanbunItemById(itemId);
+    if(!latest?.item||String(latest.folder.id)!==String(folderId)||JSON.stringify(latest.item)!==baseline259)throw new Error('生成中に漢文カードが変更されました。再生成をやり直してください。');
+    if(typeof data.kundoku!=='string'||!data.kundoku.trim()||typeof data.translation!=='string'||!data.translation.trim())throw new Error('書き下し文または現代語訳が不足しています。元のカードを保持しました。');
+    const latestItem=latest.item;
+    const next=normalizeIftyKanbunItem({...latestItem,...data,...ifty140MergeNames({...latestItem},data,latestItem.title),okurigana:Array.isArray(data.okurigana)?data.okurigana:(Array.isArray(data.annotations)?convertIftyKanbunAnnotationsToOkurigana(data.annotations,latestItem.originalText):latestItem.okurigana),memoryText:[data.kundoku,data.translation].join('／'),originalText:latestItem.originalText,id:latestItem.id,source:'ALLIA',updatedAt:Date.now(),regeneratedAt:Date.now()});
+    if(!next)throw new Error('漢文データを再生成できませんでした。');
+    recordUndoState('漢文再生成'); Object.assign(latestItem,next); savePracticeData(); refreshIftyKanbunFolderDynamic(folderId);
   } catch(error){alert(String(error.message||error));}
   finally{setIftyRegenerateButtonState(`iftyRegenKanbun_${item.id}`,false);}
 };
@@ -13018,6 +13039,7 @@ window.submitIftyKanbunPracticeWritten=async function(){
     const response=await iftyAlliaFetch(WORKER_URL,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({type:'kanbun_practice_grade',mode:currentMode,originalText:q.originalText,kundoku:q.kundoku,translation:q.translation,referenceAnswer,clozeText:q.clozeText||'',clozeLabel:q.clozeLabel||'',userAnswer:answer,handwritingImage:handwriting,subject:'KANBUN',order:getIftyPracticeOrder('KANBUN')||getIftySubjectOrder('KANBUN')})});
     const data=await response.json().catch(()=>({}));
     if(!response.ok||data.error)throw new Error(data.error||`HTTP ${response.status}`);
+    if(typeof data?.correct!=='boolean')throw new Error(ifty216T("ALLIAの採点結果を確認できません。再試行してください。","Invalid grading result. Please retry."));
     st.grading=false;st.answered=true;st.correctLast=data.correct===true;st.feedback=String(data.feedback||'').trim();st.modelAnswer=String(data.modelAnswer||referenceAnswer||'').trim();
     st.lastSubmission={typedAnswer:answer,handwritingImage:handwriting,firstFeedback:st.feedback,firstModelAnswer:st.modelAnswer,referenceAnswer,challenged:false};
     if(st.correctLast)st.correct+=1;else st.wrong+=1;
@@ -20688,6 +20710,7 @@ window.submitIftyBasicPracticeAnswer = async function() {
   try{
     const response=await iftyAlliaFetch(WORKER_URL,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({type:'basic_sentence_grade',difficulty:st.difficulty,direction:st.currentDirection,prompt:st.currentDirection==='ja_to_en'?item.ja:item.en,referenceAnswer:registeredAnswer,userAnswer:answer})});
     const data=await response.json(); if(!response.ok)throw alliaHttpError(response,data,'採点に失敗しました。');
+    if(typeof data?.correct!=='boolean')throw new Error(ifty216T("ALLIAの採点結果を確認できません。再試行してください。","Invalid grading result. Please retry."));
     const correct=data.correct===true; if(correct)st.correct++;else st.wrong++; st.last={answer,correct}; if(!correct)ifty162Capture('BASIC SENTENCES',{prompt:st.ifty143Prompt||'',referenceAnswer:registeredAnswer,instruction:st.currentDirection==='ja_to_en'?'英訳を入力':'和訳を入力'},'written',registeredAnswer,item.id); recordIftyBasicSentenceStudy(item.id,correct); savePracticeData(); renderIftyBasicPracticeFeedback(correct,data.feedback||'',registeredAnswer,false);
   }catch(error){
     st.answered=false;
@@ -26049,6 +26072,7 @@ example: q.example || '',
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
 
+    if(typeof data?.correct!=='boolean')throw new Error(ifty216T("ALLIAの採点結果を確認できません。再試行してください。","Invalid grading result. Please retry."));
     const correct = data.correct === true;
     st.answered = true;
     if (correct) st.correct += 1;
@@ -27919,6 +27943,7 @@ ${q.accentSourceIPA?'参照IPA：'+q.accentSourceIPA+'\n':''}参照元：${q.acc
       data=await response.json();
       if(!response.ok)throw alliaHttpError(response, data, '採点に失敗しました。');
     }
+    if(typeof data?.correct!=='boolean')throw new Error(ifty216T("ALLIAの採点結果を確認できません。再試行してください。","Invalid grading result. Please retry."));
     const correct=data.correct===true;
     const reviewStateBefore = set.systemReview ? snapshotIftyReviewState(q.wordId) : null;
     const wasInReviewBefore=(set.reviewWordIds||[]).includes(q.wordId);
@@ -29548,6 +29573,71 @@ touch-action: none;
     `;
   }
 
+  // STEP260: offline, purpose-based operation guide. Source: STEP259 school guide + verified UI labels.
+  function renderIfty260ManualGuide() {
+    const topics = [{"group":"START","groupJa":"はじめに","groupEn":"Getting started","title":"まずはこの順番で使う","sub":"初回登録から1回の演習まで","steps":[["HOMEを開く","IFTY IDを作成・ログイン。復旧コードは安全な場所に保管する。"],["科目とフォルダを選ぶ","LANGUAGESなどを開き、単元名のフォルダを作る。"],["教材を3〜5件追加","生成された内容を確認して、誤りは編集する。"],["PRACTICEへ進む","クイズフォルダを作り、教材を追加して開始する。"]],"tip":"最初は1教科・1フォルダ・1形式で十分。","en":["Get started","Sign in or create an IFTY ID; keep the recovery code safe.","Choose a subject and create a folder.","Add 3–5 items and check or edit the generated data.","Open PRACTICE, make a quiz set, add items and start.","Begin with one subject, one folder and one question type."],"alias":"初心者 初回 何から 使い方 ログイン","page":3},{"group":"START","groupJa":"はじめに","groupEn":"Getting started","title":"画面の名前を覚える","sub":"どこに行けばよいか迷ったら","steps":[["HOME","教科・学習状況・各種ツールへの入口。"],["各教科","学習フォルダの作成、教材登録・編集・検索。"],["PRACTICE","フラッシュカード、クイズなどの演習。"],["ALLIA / MANUAL","AIへの質問・編集依頼と、使い方の参照。"]],"tip":"MANUALは移動・最小化・閉じる操作が可能。画面幅で配置は変わる。","en":["Find your way around","HOME: access subjects, tools and study progress.","Subject pages: create folders, add, edit and search items.","PRACTICE: flashcards and quizzes.","ALLIA: ask questions or request edits; MANUAL: usage help.","The manual can be moved, minimised or closed; layout varies by screen size."],"alias":"","page":4},{"group":"START","groupJa":"はじめに","groupEn":"Getting started","title":"何を勉強するかで教科を選ぶ","sub":"学習したい内容から探す","steps":[["LANGUAGES / BASIC SENTENCES","単語・熟語は前者、英文・英作文は後者。"],["ANCIENT / KANBUN / KANJI","古文単語・文法、漢文・句法、漢字・熟語。"],["社会・理科・その他","社会・理科・保健や情報など。"],["TOOLS","YEARS・PLACES・音読・英会話・発音など。"]],"tip":"名称表示の設定によって日本語・英語の表示が異なる場合があります。","en":["Choose a subject","LANGUAGES for words and phrases; BASIC SENTENCES for sentences.","ANCIENT for classical Japanese; KANBUN for classical Chinese; KANJI for characters.","SOCIAL STUDIES, SCIENCE and OTHERS for their respective topics.","TOOLS includes YEARS, PLACES, reading aloud, conversation and pronunciation.","Names may be displayed in Japanese or English."],"alias":"","page":5},{"group":"MATERIAL","groupJa":"教材の登録・整理","groupEn":"Materials and folders","title":"学習フォルダとクイズフォルダは別","sub":"最も重要な区別","steps":[["学習フォルダ","教材の原本を登録・整理・編集する場所。"],["クイズフォルダ","出題対象と形式・難易度などを設定する場所。"],["教材を追加した後","PRACTICEのクイズフォルダにも出題対象を追加する。"],["既存セットの更新","追加した教材が含まれるか確認。対応する更新操作で反映する。"]],"tip":"例：学習フォルダ「中国史」→ クイズフォルダ「中国史・年号20問」。","en":["Study folders vs quiz folders","Study folders contain the original learning items.","Quiz folders store the items to test and settings.","After adding study items, add them to the quiz set too.","Check the existing set and use its available add or update action.","Example: China history study folder → China history dates quiz."],"alias":"出ない 出題されない 追加 反映 同期 クイズフォルダ","page":6},{"group":"MATERIAL","groupJa":"教材の登録・整理","groupEn":"Materials and folders","title":"教材を登録する2つの方法","sub":"AI生成と手動入力の使い分け","steps":[["追加","語句を入力して追加。ALLIAが意味・解説などを生成する。"],["白紙・手動","自分のノートや教科書の内容を登録。対応する教科で利用。"],["生成内容を確認","意味・年号・用法などをチェックし、必要なら編集。"],["再生成","対応カードで再生成を選び、改善してほしい内容を指定。"]],"tip":"AIの出力は正解保証ではない。確実な情報は手動登録でもよい。","en":["Add learning items","Enter a term to generate information with ALLIA.","Use blank/manual entry where available for known material.","Check meaning, dates and usage; edit mistakes.","Use regenerate on supported cards and specify what to improve.","AI can be wrong; manual entry is also useful."],"alias":"","page":7},{"group":"MATERIAL","groupJa":"教材の登録・整理","groupEn":"Materials and folders","title":"検索・整理・重複を防ぐ","sub":"教材が増えたときの操作","steps":[["追加／検索の切替","検索中の入力は教材として登録されない。"],["完全一致の優先","語句名・別名を使って目的のカードを探す。"],["フォルダテーマ","教材生成時の範囲・文脈を設定。既存教材は自動変更されない。"],["別名・移動・削除","表記揺れを登録し、移動先と重複を確認する。"]],"tip":"「移動先」スクロール用パネルと教材の移動は別。削除前はバックアップ。","en":["Search and organise","Switch between Add and Search; searching does not register a term.","Search by the term or alias; exact matches come first.","Folder themes guide future generation, not existing items.","Check aliases, duplicates and destination before moving or deleting.","The jump panel scrolls; it does not move learning items."],"alias":"","page":8},{"group":"MATERIAL","groupJa":"教材の登録・整理","groupEn":"Materials and folders","title":"外部AIから教材を取り込む","sub":"IFTYのAI枠を使わずに登録する方法","steps":[["外部AI教材生成（EXTERNAL AI IMPORT）","対応教科を選び、作成する教材の内容を入力する。"],["指示文をコピー","画面が生成する形式指定付きの依頼文を外部AIに渡す。"],["回答を貼り付け","形式・必須項目の検証を行い、教材と重複候補を確認。"],["登録先を選ぶ","既存／新規フォルダを選んで確定する。"]],"tip":"取り込み処理自体はIFTYのAI通信なし。外部AIの利用条件と情報の正確性は別途確認。","en":["Import from external AI","Open EXTERNAL AI IMPORT and choose a supported subject.","Copy the format-specific prompt to an external AI.","Paste the response and review validation and duplicates.","Choose an existing or new destination folder, then confirm.","Import itself does not call IFTY AI. Check external AI terms and accuracy."],"alias":"外部AI教材生成 import JSON","page":9},{"group":"MATERIAL","groupJa":"教材の登録・整理","groupEn":"Materials and folders","title":"教材一覧を外部に出す","sub":"印刷・他のAIで演習したいとき","steps":[["対象フォルダを開く","対象フォルダの「教材一覧」を開く。"],["形式を選ぶ","用語のみ／用語＋意味・基本情報／詳細。"],["必要なら出題指示を追加","外部AIで問題を1問ずつ出してもらう指示など。"],["コピーまたはTXT保存","プレビューで確認してから出力する。"]],"tip":"書き出しはAI通信・学習データの変更なし。共有してよい内容か確認する。","en":["Export study lists","Open the target folder and choose Study list.","Select terms only, basic information, or details.","Optionally add instructions for another AI to quiz you.","Review, copy or save as TXT.","Export does not change data or call AI. Share only permitted content."],"alias":"教材一覧 印刷 エクスポート コピー TXT","page":10},{"group":"PRACTICE","groupJa":"クイズ・演習","groupEn":"Quizzes and practice","title":"クイズフォルダを作る","sub":"初めてのクイズ設定","steps":[["PRACTICEを開く","対象教科でクエスチョン／クイズフォルダを選ぶ。"],["セットを新規作成","名称を決め、出題形式・問題数・順序を設定。"],["出題対象を追加","選択した教材、学習フォルダ、全教材などから追加。"],["開始する","問題に回答し、採点・解説を確認。"]],"tip":"選択問題などは十分な異なる教材数が必要。まず5問程度で試す。","en":["Create a quiz set","Open PRACTICE and the quiz folder for the subject.","Create a set and choose type, count and order.","Add items from selected items, folders or all items, where supported.","Start and review answers and explanations.","Choice questions need enough distinct items; try five first."],"alias":"開始できない 選択肢 問題がない","page":11},{"group":"PRACTICE","groupJa":"クイズ・演習","groupEn":"Quizzes and practice","title":"フラッシュカードの使い方","sub":"短時間で知識を確認","steps":[["セットを作る","出題する教材を選び、カードの方向を指定する。"],["表を見て思い出す","答えを見る前に、自分の言葉で回答する。"],["裏返して確認","表記・意味・例文などを確認。"],["復習対象を設定","覚えていない教材は対応する復習機能に登録する。"]],"tip":"AI生成を伴わない保存済み教材の確認に向く。","en":["Flashcards","Create a set and select the card direction.","Recall the answer before revealing it.","Flip to check spelling, meaning or examples.","Mark difficult items for review where available.","Useful for practising saved items without AI generation."],"alias":"","page":12},{"group":"PRACTICE","groupJa":"クイズ・演習","groupEn":"Quizzes and practice","title":"形式・方向・問題数を決める","sub":"目的に合った問題を選択","steps":[["出題方向","語彙→意味、意味→語彙、混合など（対応形式）。"],["出題形式","選択・記述・穴埋め・正誤など、必要な形式を指定。"],["問題数・順序","問題数を入力し、ランダム等の設定を選ぶ。"],["形式を分ける","手書き・画像・並べ替え等は他形式と併用できない場合がある。"]],"tip":"STEP212以降は問題数の共通上限999。教材数と時間に合わせて少量から。","en":["Question types and count","Choose a direction, such as term to meaning.","Select choice, written, gap-fill or true/false as supported.","Set count and random order.","Some handwriting, image and ordering modes cannot be mixed.","The common count limit is 999, but choose a manageable number."],"alias":"","page":13},{"group":"PRACTICE","groupJa":"クイズ・演習","groupEn":"Quizzes and practice","title":"難易度・必出・固定形式","sub":"試験範囲に合わせる設定","steps":[["難易度","EASY / NORMAL / HARD / EXTREME（対応AI問題）。"],["必ず出す","重要教材を☆で指定。通常の教材選択とは別。"],["固定形式","特定の教材だけ出題形式を固定。「自動」はセット設定に従う。"],["派生問題","功績・背景・発生経緯・用語の違いなどを選ぶ。"]],"tip":"必出数が問題数を超えないようにする。難易度は正答率を保証しない。","en":["Difficulty and required items","Select EASY, NORMAL, HARD or EXTREME for supported AI questions.","Use the star to mark a required item, separately from ordinary selection.","Fix a question type per item, or leave Auto.","Choose related-question targets such as achievements, causes and differences.","Required items must fit the number of questions; difficulty is not a score guarantee."],"alias":"必出 必ず出す 固定形式 派生 難易度","page":14},{"group":"PRACTICE","groupJa":"クイズ・演習","groupEn":"Quizzes and practice","title":"正誤・訂正問題の解き方","sub":"間違った文を直す練習","steps":[["正しい／誤りあり","まず文全体の正誤を判断する。"],["誤りを訂正","間違いの箇所と正しい内容を入力。全文でも部分訂正でも可。"],["採点を確認","模範解答・解説を読み、根拠を確認する。"],["再生成や質問","問題がおかしい場合は対応画面のALLIAに質問する。"]],"tip":"例：We discuss about the problem. → 誤りあり → about を削除。","en":["True/false and correction","Decide whether the whole statement is correct.","If false, enter a full correction or explain the specific change.","Check the model answer and reasoning.","Ask ALLIA or regenerate if supported.","Example: We discuss about the problem. → Remove about."],"alias":"","page":15},{"group":"PRACTICE","groupJa":"クイズ・演習","groupEn":"Quizzes and practice","title":"問題が分からない・おかしい","sub":"演習中に困ったとき","steps":[["分からない／スキップ","答えの確認・次の問題への移動。集計上の扱いも確認。"],["ALLIAへの質問","対応画面で解答前・解答後に疑問を質問する。"],["再生成","問題の意図・難易度・形式の希望を入力できる場合がある。"],["採点への異議","対応する採点画面で根拠を説明し、再評価を依頼する。"]],"tip":"再評価もAIによる判定。教科書や先生の説明を優先する。","en":["When a question seems wrong","Use unknown/skip where available and check how it is counted.","Ask ALLIA before or after answering where supported.","Regenerate with a more specific request when available.","Use the grading challenge to explain your reason.","AI re-evaluation can also be wrong; use reliable course materials."],"alias":"誤答 異議 異議申し立て 採点 間違い 再生成","page":16},{"group":"LANGUAGES","groupJa":"英語・英文","groupEn":"Vocabulary and sentences","title":"英単語・熟語の登録","sub":"LANGUAGES","steps":[["フォルダを作る","例：英検準1級／Lesson 5。"],["単語を追加","curtail などを入力し、語義・例文・語法を確認する。"],["別名・表記・意味を編集","複数の意味、語法、表記を整理する。"],["例文を活用","保存された例文を確認し、対応する例文資産機能で再利用。"]],"tip":"例：curtail public expenditure = 公的支出を削減する。","en":["Register vocabulary","Create a folder, such as Lesson 5.","Add a word and check meaning, examples and usage.","Edit aliases, spellings and meanings.","Reuse saved examples through supported example-bank features.","Example: curtail public expenditure."],"alias":"","page":17},{"group":"LANGUAGES","groupJa":"英語・英文","groupEn":"Vocabulary and sentences","title":"英語クイズを使い分ける","sub":"LANGUAGES / PRACTICE","steps":[["選択・記述","意味や語彙を想起。4択には異なる候補が必要。"],["例文・語法穴埋め","前置詞・定型表現・文脈に合う語を答える。"],["作文・和訳・派生","語彙を使って文を作る／文脈に即して訳す。"],["リスニング・活用・強勢","対応する音声・活用形・第一強勢などを確認する。"]],"tip":"語法の例：depend ___ the result → on。選択・一部の保存済み問題はAI不要。","en":["English quiz types","Choose multiple-choice or written recall.","Practise examples, prepositions and collocations with gaps.","Practise writing, translation or related questions.","Use listening, inflection or stress exercises where supported.","Example: depend ___ the result → on. Some saved-item quizzes need no AI."],"alias":"","page":18},{"group":"LANGUAGES","groupJa":"英語・英文","groupEn":"Vocabulary and sentences","title":"BASIC SENTENCES：英文を登録","sub":"単語ではなく文単位で練習する","steps":[["英文・和訳を登録","フォルダに文を入れ、和訳を確認・編集。"],["方向を選ぶ","日→英の再現、英→日の理解など。"],["穴埋め","空欄数や選び方を設定できる対応画面を利用。"],["フォルダから追加・更新","既存セットに新しい英文を反映。重複候補に注意。"]],"tip":"例：The reform was far from satisfactory. → far / from を穴埋め。","en":["BASIC SENTENCES: register","Register a sentence and its translation; check and edit it.","Choose the appropriate recall direction.","Configure gaps in supported exercises.","Add or update items from the study folder into the set.","Example: The reform was far from satisfactory. → far / from."],"alias":"","page":19},{"group":"LANGUAGES","groupJa":"英語・英文","groupEn":"Vocabulary and sentences","title":"BASIC SENTENCES：採点と復習","sub":"文全体を再現する練習","steps":[["記述","日本語などから英文を自分で書く。"],["解説を確認","語順・文法・意味の違いを確認する。"],["穴埋めとの使い分け","特定表現を覚えるには穴埋め、全文再現には記述。"],["正誤・訂正","誤った文法・語法を見抜き、正しく直す。"]],"tip":"通常の穴埋め判定は端末内。記述や異議の評価はAIを利用する場合がある。","en":["BASIC SENTENCES: practise","Write the complete sentence from the prompt.","Review grammar, word order and meaning.","Use gaps for specific expressions and writing for whole sentences.","Use true/false and correction for grammar and usage.","Ordinary gap grading is local; written grading or challenges may use AI."],"alias":"","page":20},{"group":"LANGUAGES","groupJa":"英語・英文","groupEn":"Vocabulary and sentences","title":"英作文演習（ENGLISH WRITING）","sub":"BASIC SENTENCESとは別の作文練習","steps":[["HOME・サイドメニュー","英作文演習を開く。"],["課題形式","英検・ディベート・要約など、画面で利用可能な形式を選ぶ。"],["回答","課題を確認し、英文を書いて添削を依頼する。"],["振り返り","文法・語彙・構成など、形式に応じた評価と改善点を確認する。"]],"tip":"AIの添削結果は目安。課題の要求と自分の意図に合っているか確認する。","en":["ENGLISH WRITING","Open English Writing from HOME or the side menu.","Choose a supported task, such as Eiken, debate or summary.","Read the task and submit your own English response for review.","Check criteria and feedback appropriate to the task.","AI feedback is indicative; verify task fulfilment and intended meaning."],"alias":"英作文 writing エッセイ 要約 ディベート","page":0},{"group":"SUBJECTS","groupJa":"教科別学習","groupEn":"Subjects","title":"古文：単語と文法を学ぶ","sub":"ANCIENT","steps":[["単語を登録","古文単語・意味・品詞・例文を確認する。"],["文法を登録","助動詞などは接続・活用・意味を区別する。"],["演習形式を選ぶ","意味・読み・活用・識別・文法説明などの対応形式。"],["文脈で確認","同じ助動詞でも意味が変わる場合、前後の文を確認する。"]],"tip":"例：「む」には推量・意志などがある。用法は文脈で判断。","en":["ANCIENT: vocabulary and grammar","Register classical Japanese words, meanings, parts of speech and examples.","For auxiliaries, distinguish attachment, conjugation and meanings.","Choose available meaning, reading, conjugation, identification or explanation tasks.","Use the context to choose a meaning.","Example: む may express conjecture or intention."],"alias":"","page":21},{"group":"SUBJECTS","groupJa":"教科別学習","groupEn":"Subjects","title":"漢文：原文・句法を登録","sub":"KANBUN","steps":[["原文を入力","本文または学びたい句法を登録。原文は確認して保存。"],["訓点を確認","返点・送り仮名を原文とは別に扱う。対応エディタで修正する。"],["書き下し・現代語訳","読み順、否定、使役、反語などを確認。"],["句法・例文","意味・要点・例文を照合し、必要に応じて再生成。"]],"tip":"STEP259では定型句と実際の文の区別等を改善。AIの解釈は要確認。","en":["KANBUN: source and patterns","Register a source sentence or a grammar pattern.","Check and edit return marks and okurigana separately from the source.","Check Japanese reading order and modern translation.","Review grammar points and examples; regenerate if necessary.","STEP259 improves pattern detection. AI readings still need checking."],"alias":"返り点 返点 訓読 白文 再読文字 送り仮名","page":22},{"group":"SUBJECTS","groupJa":"教科別学習","groupEn":"Subjects","title":"漢文：出題形式を選ぶ","sub":"KANBUN / PRACTICE","steps":[["シンプル・現代語訳","句法の意味や本文の意味を答える。"],["書き下し","原文から日本語の読み順と送り仮名を再現する。"],["穴埋め・返点","不足部分を補う／訓点を指定する。"],["同義・派生・正誤","同じ意味の表現や句法の違いを確認する。"]],"tip":"例：不亦楽乎 → 亦た楽しからずや。反語の意味まで確認する。","en":["KANBUN: practice types","Use simple or modern-translation questions for meaning.","Reconstruct the Japanese reading and okurigana.","Complete gaps or specify return marks.","Practise equivalents, related questions and true/false where supported.","不亦楽乎 → 亦た楽しからずや. Check the rhetorical meaning."],"alias":"返点 返り点 書き下し 訓読","page":23},{"group":"SUBJECTS","groupJa":"教科別学習","groupEn":"Subjects","title":"漢字：読み・意味・手書き","sub":"KANJI","steps":[["漢字・熟語を追加","読み、意味、関連語などを確認する。"],["読み・意味の問題","音読み・訓読み・熟語の意味を答える。"],["書き取り","タイピング・対応する手書き形式を選ぶ。"],["関連語・派生","類義語・対義語・意味説明などを練習する。"]],"tip":"例：きょうじ → 矜持。読みが同じ別の漢字と区別する。","en":["KANJI: readings and writing","Add characters and compounds with readings and meanings.","Practise readings and meanings.","Choose typing or supported handwriting.","Practise related words and explanations.","Distinguish homophones, e.g. きょうじ → 矜持."],"alias":"","page":24},{"group":"SUBJECTS","groupJa":"教科別学習","groupEn":"Subjects","title":"社会：用語から歴史の流れへ","sub":"SOCIAL STUDIES","steps":[["分野・フォルダ","世界史、日本史、地理、公共から学習範囲を整理。"],["教材を追加","人物・制度・事件・地名など。定義・時代・背景を確認。"],["出題形式","用語記述、漢字手書き、時代、年号、並べ替え、説明など。"],["派生・正誤・画像","背景や因果、類似制度の違い、対応画像の知識を練習。"]],"tip":"例：九品中正の仕組みと門閥貴族の形成との関係を説明する。","en":["SOCIAL STUDIES","Organise Japanese history, world history, geography and civics.","Register people, systems, events and places; verify dates and context.","Choose terms, handwriting, periods, dates, ordering or explanations.","Use related, true/false and image questions where supported.","Explain how a system relates to its historical background."],"alias":"","page":25},{"group":"SUBJECTS","groupJa":"教科別学習","groupEn":"Subjects","title":"理科・その他の教科","sub":"SCIENCE / OTHERS","steps":[["理科の分野","物理・化学・生物・地学の範囲を整理。"],["教材を登録","用語、原理、公式、単位、条件、実験を確認。"],["理科の演習","公式・用語・記述・並べ替え・画像など対応形式を選択。"],["OTHERS","保健・情報など専用教科がない分野を用語と説明で学ぶ。"]],"tip":"例：F = ma の各記号と単位を確認し、成立条件も説明できるようにする。","en":["SCIENCE and OTHERS","Organise physics, chemistry, biology and earth science.","Register principles, formulas, units, conditions and experiments.","Choose supported formula, written, ordering or image tasks.","Use OTHERS for health, information studies and other topics.","For F = ma, know the variables, units and conditions."],"alias":"","page":26},{"group":"REVIEW","groupJa":"復習・ミス分析","groupEn":"Review and mistakes","title":"復習対象と苦手候補","sub":"忘れた教材を見つけ直す","steps":[["復習対象","対応カードから復習登録し、復習欄で確認する。"],["苦手候補","過去の回答結果に基づく候補を確認する。"],["今日の学習","HOMEの学習状況・目標・連続学習などを確認。"],["再演習","復習対象・苦手教材から問題を解き直す。"]],"tip":"苦手候補は学力の断定ではない。記録対象や統計の範囲を確認する。","en":["Review and weak-item candidates","Mark supported cards for review.","Check weak-item candidates based on recorded answers.","Check study goals and activity on HOME.","Repeat review and weak-item exercises.","Candidates are not an assessment of your overall ability."],"alias":"","page":27},{"group":"REVIEW","groupJa":"復習・ミス分析","groupEn":"Review and mistakes","title":"ミスの記録を使う","sub":"STEP255以降の誤答分析","steps":[["ミスの記録を開く","対応する演習の誤答から自動分類の候補が記録される。"],["原因を確認・変更","分類、ミスの内容、次回の注意点を自分で修正できる。"],["自分で記録","教科・分類・内容・次回の注意点を入力する。"],["解答前チェック","設定で過去の注意点を表示。問題の正解は表示しない。"]],"tip":"直近150件を保持。傾向の件数は正答率とは異なる。","en":["Mistake journal","Open the mistake journal; supported wrong answers create classification candidates.","Review or edit the category, mistake and next-time reminder.","Add your own entries by subject and category.","Enable pre-answer reminders to see past mistakes, not the current answer.","The latest 150 entries are kept; counts are not accuracy rates."],"alias":"ミスの記録 解答前チェック ケアレスミス","page":28},{"group":"ALLIA","groupJa":"AIの使い方","groupEn":"Using AI","title":"ALLIA：質問と編集を使い分ける","sub":"フローティングAIパネル","steps":[["質問専用（省AI）","解説や疑問を質問。編集のAI判定を省略する。"],["自動・編集も依頼","教材の変更などを依頼するモード。対象教科・フォルダを確認。"],["編集案を確認","変更内容を読んで「編集を適用」。意図しない変更は適用しない。"],["写真・添付","画像が残っている場合は不要になったら外す。"]],"tip":"質問だけなら質問専用。編集が必要なときだけ自動を使う。","en":["ALLIA: questions or edits","Questions only skips AI edit planning.","Auto allows edit requests; check the subject and destination.","Review the proposed changes before applying them.","Remove attachments when no longer needed.","Use Questions only for explanations and Auto for edits."],"alias":"質問専用 省AI 自動 編集 モード","page":29},{"group":"ALLIA","groupJa":"AIの使い方","groupEn":"Using AI","title":"ALLIAで教材をまとめて登録","sub":"STEP258のプロンプト登録","steps":[["対象教科を開く","英語・古文・漢文・漢字・社会・理科の対応画面で利用。"],["プロンプト登録","例「中国史の重要な制度を5件、フォルダに追加して」。"],["編集案を確認","1回12件まで。生成内容・対象フォルダを確認する。"],["編集を適用","確認後に登録。既存教材への意図しない変更は拒否される設計。"]],"tip":"プロンプト登録はテキスト専用。添付写真を外して使う。","en":["ALLIA: prompt registration","Open a supported subject page.","Enter a text request for new items, such as five history terms.","Review the proposal, up to 12 items at a time.","Apply only after checking the content and destination.","Prompt registration is text-only; remove images first."],"alias":"プロンプト登録 一括追加","page":30},{"group":"ALLIA","groupJa":"AIの使い方","groupEn":"Using AI","title":"写真から英単語をまとめて登録","sub":"LANGUAGES / ALLIA","steps":[["写真を選ぶ","教材の画像を添付し、写真から単語を抽出する。"],["候補を確認","綴り・漏れ・重複を修正。1行に1語ずつ入力も可能。"],["追加先を選ぶ","既存フォルダまたは新しいフォルダ。"],["編集案を作る","最大12語ずつ生成し、確認後「編集を適用」。"]],"tip":"個人情報や他人の顔が入った画像は送らない。権利に配慮する。","en":["Register words from images","Attach an image of study material and extract words.","Check spelling, omissions and duplicates; one word per line is supported.","Choose an existing or new folder.","Generate up to 12 words at a time, review and apply.","Avoid private information and other people's faces; respect rights."],"alias":"","page":31},{"group":"ALLIA","groupJa":"AIの使い方","groupEn":"Using AI","title":"ORDER：AIの生成方針を設定","sub":"教科と用途ごとの指示","steps":[["対象教科を確認","別教科のORDERは使われない設計。"],["用途を分ける","意味・教材生成、チャット、PRACTICEの対応する範囲を選ぶ。"],["具体的に指示","例「漢文は書き下し・現代語訳・句法を区別して説明」。"],["出力を確認","生成方針であり、既存教材を自動変更するものではない。"]],"tip":"ORDERで正確性が保証されるわけではない。必須形式や採点ルールは維持される。","en":["ORDER: generation preferences","Confirm the active subject.","Choose the meaning/generation, chat or practice scope.","Give precise instructions, e.g. distinguish KANBUN reading and translation.","Review the result; existing items are not automatically rewritten.","ORDER does not guarantee accuracy or override mandatory rules."],"alias":"注文 ORDER 生成方針","page":32},{"group":"ALLIA","groupJa":"AIの使い方","groupEn":"Using AI","title":"AI生成が失敗したとき","sub":"利用制限・通信・回答の不備","steps":[["エラーを読む","日次枠、一時制限、種類不明の制限、通信障害を区別する。"],["連続再試行を避ける","一時的な障害なら時間をおいて再試行。解除時刻は断定しない。"],["別の演習へ","保存済み教材のフラッシュカード・対応選択問題などを利用。"],["誤情報は修正","重要事項は教科書・辞書と照合し、手動編集する。"]],"tip":"STEP215で残量モニターは廃止。現在の利用残量を正確に示す機能ではない。","en":["AI errors and limits","Distinguish daily limits, temporary limits, unknown limits and connection failures.","Avoid repeated retries; wait if the service reports a temporary failure.","Use saved flashcards or available local exercises.","Verify and manually edit inaccurate information.","The old quota monitor was removed in STEP215; no exact remaining quota is displayed."],"alias":"429 生成できない 上限 残量 エラー 制限","page":33},{"group":"TOOLS","groupJa":"学習ツール","groupEn":"Study tools","title":"YEARS：年号を覚える","sub":"出来事と年号を結びつける","steps":[["フォルダを作る","時代や地域ごとに整理。"],["年号を登録","西暦・紀元前の区別、出来事と年代を確認。"],["語呂合わせ","対応する生成・再生成機能で候補を確認する。"],["演習","出来事→年号／年号→出来事など対応形式を選ぶ。"]],"tip":"例：1789年 → フランス革命。年号の事実は資料で確認。","en":["YEARS","Make folders by period or region.","Register dates; check BCE/CE and events.","Generate or regenerate mnemonic candidates where supported.","Practise event-to-date or date-to-event where available.","Check the dates against a reliable reference."],"alias":"","page":34},{"group":"TOOLS","groupJa":"学習ツール","groupEn":"Study tools","title":"PLACES：地図と地名","sub":"位置・範囲と知識を関連づける","steps":[["地名を登録","地図上の地点・説明を確認し、必要なら修正。"],["レイヤーを使う","対応する地域・勢力・領域などの表示を選ぶ。"],["AI生成の確認","地名や位置・領域候補を地図資料と照合。"],["地図クイズ","出題対象とモードを確認して練習する。"]],"tip":"地名の点と歴史的な領域は別。川・山脈などは生成精度に限界がある。","en":["PLACES","Register a place and verify its location and explanation.","Use supported region or territory layers.","Check AI-generated locations and areas against maps.","Choose the items and modes for map quizzes.","Points differ from areas; rivers and mountains have generation limitations."],"alias":"","page":35},{"group":"TOOLS","groupJa":"学習ツール","groupEn":"Study tools","title":"英会話：ALLIAと練習","sub":"ENGLISH CONVERSATION","steps":[["設定","話題・英語レベル・会話の進め方を選ぶ。"],["先手・後手","自分から話し始めるか、相手の発言から始めるかを選ぶ。"],["発話","対応する音声入力やテキスト入力、読み上げを利用。"],["振り返り","会話の評価・表現改善など、表示されるフィードバックを確認。"]],"tip":"まず短い話題で練習。AIの評価は目安。相互フレンド通話は別機能。","en":["English conversation","Choose a topic, level and conversation settings.","Choose whether you or ALLIA speaks first.","Use available voice/text input and playback.","Review the evaluation and suggested expressions.","AI feedback is indicative; friend calls are a separate function."],"alias":"","page":36},{"group":"TOOLS","groupJa":"学習ツール","groupEn":"Study tools","title":"発音：録音と比較","sub":"PRONUNCIATION","steps":[["教材を準備","練習フォルダを作るかLANGUAGESからIMPORT。"],["標準発音を聞く","音声・発音記号やガイドを確認。"],["録音する","対応画面で短い発話を録音して採点を依頼。"],["改善点を確認","発音・強勢などのコメントを参考に繰り返す。"]],"tip":"テキストから作る発音ガイドは録音分析とは別。音声認識・採点には誤りもある。","en":["Pronunciation","Create a practice folder or import from LANGUAGES.","Listen to the model pronunciation and check IPA or guidance.","Record a short utterance and request assessment.","Review feedback on sounds and stress; repeat.","Text pronunciation guides and recording analysis differ; assessment can be wrong."],"alias":"","page":37},{"group":"TOOLS","groupJa":"学習ツール","groupEn":"Study tools","title":"READ ALOUD：音読を始める","sub":"原文入力・OCR・読み上げ","steps":[["原文を準備","直接入力／貼り付け。写真からのOCRは任意。"],["原文を確認","抽出した文章の誤字を訂正して反映する。"],["すぐに読む","原文読み上げを使って練習。言語・声・速度を選ぶ。"],["ライブラリに保存","教材名・フォルダ・設定を確認して保存。"]],"tip":"AI分析なしでも原文読み上げができる場合がある。端末音声に依存。","en":["READ ALOUD: start","Type or paste the text; OCR is optional.","Correct OCR errors before applying the text.","Use original-text playback and choose available voice and speed settings.","Save the named material and settings in the library.","Original playback may work without AI analysis, depending on the device."],"alias":"","page":38},{"group":"TOOLS","groupJa":"学習ツール","groupEn":"Study tools","title":"READ ALOUD：詳しい音読設定","sub":"スラッシュ・発音ガイド・MP3","steps":[["設定を調整","区切りの細かさ、チャンク・文末停止、会話話者を設定。"],["設定を適用して全文生成","スラッシュ・IPA強勢・音変化候補などを確認。"],["オーバーラッピング","原文または設定反映版を読み上げ、追いかけて音読。"],["MP3・回数","原文／設定版を別々に出力。自分の音読完了回数を記録する。"]],"tip":"KOKOROの初回取得は約92MB以上（Wi-Fi推奨）。AI分析の音変化と音声は完全一致しない。","en":["READ ALOUD: advanced","Set chunking, pauses and dialogue speakers.","Apply settings and generate the full analysis; review slashes, stress and sound-change suggestions.","Use original or processed playback for overlapping practice.","Export original/processed MP3 separately; record completed readings.","Kokoro first downloads about 92 MB or more. Wi-Fi recommended; guidance and audio may differ."],"alias":"KOKORO 音声 ダウンロード オーバーラッピング 音読完了","page":39},{"group":"SHARE","groupJa":"共有・対戦","groupEn":"Sharing and games","title":"教材を友達に渡す","sub":"フォルダ共有と取り込み","steps":[["共有操作","対象フォルダで共有を開き、内容を確認。"],["リンク／ファイル","LINEなら対応する「LINE用ファイル（.txt）」も利用可能。"],["受け取る","フォルダを読み込みから.txt等の対応形式を選ぶ。リンクはログインが必要。"],["取込結果を確認","共有はコピーとして扱う。共同編集とは異なる。"]],"tip":"リンクには有効期限がある。個人情報や共有権限に注意。","en":["Share folders","Open the folder's sharing options and review its contents.","Choose a link or a file; LINE-compatible TXT is available.","Import the supported file or sign in to retrieve a link.","Check imported items; sharing creates a copy, not live co-editing.","Links expire. Check privacy and sharing permissions."],"alias":"LINE 共有リンク txt","page":40},{"group":"SHARE","groupJa":"共有・対戦","groupEn":"Sharing and games","title":"クラスを作る・参加する","sub":"クラスと共有フォルダ","steps":[["クラス作成／参加","名前を設定して作成、またはクラスコードで参加。"],["Owner","作成者。役割・クラス管理などを担当する。"],["Editor / Member","Editorは対応する共有教材編集、Memberは閲覧・取得が中心。"],["共有教材","共有するフォルダを選び、取得・更新の内容を確認。"]],"tip":"クラス参加だけで個人の教材・成績・フレンドが自動公開されるわけではない。","en":["Classes and shared folders","Create a class or join with a class code.","Owner manages roles and class settings.","Editor can edit supported shared items; Member can retrieve/view.","Review the folder contents before publishing or retrieving.","Joining a class does not automatically publish personal study data, grades or friends."],"alias":"","page":41},{"group":"SHARE","groupJa":"共有・対戦","groupEn":"Sharing and games","title":"フレンド・対戦グループ","sub":"STEP256の対戦導線","steps":[["フレンド登録","相手のIFTY ID等を使い申請し、相手の承認を待つ。"],["フレンド対戦","相互フレンド1〜10人を選び、グループ名を設定。"],["招待を承認","参加する側は届いた対戦招待を確認して承認する。"],["対戦へ","参加中のグループから利用可能なゲームを選ぶ。"]],"tip":"退出・削除の前に進行中ゲームへの影響を確認する。","en":["Friends and friend games","Send a friend request and wait for acceptance.","Choose 1–10 mutual friends and name a game group.","Review and accept the game invitation.","Choose an available game from the joined group.","Consider active games before leaving or deleting a group."],"alias":"フレンド対戦 招待 入室","page":42},{"group":"SHARE","groupJa":"共有・対戦","groupEn":"Sharing and games","title":"GROUP QUIZ・CHAT GAME","sub":"友達と問題を解く","steps":[["GROUP QUIZ","問題バンク・ルームを利用し、参加者と出題を設定する。"],["開始・解答","画面の現在の役割・解答権・進行状態に従う。"],["CHAT GAME","対応するしりとり等のルールとターン表示を確認。"],["入室できないとき","ログイン、クラス／グループ参加、招待承認、ルーム状態を確認。"]],"tip":"ゲームの表示は進行中の状態に依存。更新・再入室前にルームの状態を確認。","en":["GROUP QUIZ and CHAT GAME","Use the question bank and rooms to set participants and questions.","Follow the current role, answer rights and game state.","For chat games, follow the rules and turn display.","If you cannot join, check login, membership, invitations and room state.","Check the room state before reloading or rejoining."],"alias":"入室できない ターン しりとり","page":43},{"group":"DATA","groupJa":"保存・トラブル対処","groupEn":"Storage and troubleshooting","title":"保存と同期はどう違うか","sub":"端末保存・クラウド同期・バックアップ","steps":[["端末保存","端末内に学習データを保持する。容量には限界がある。"],["クラウド同期","ログインしたアカウントでデータを同期する。通信・保存状態を確認。"],["PERIODIC","自動バックアップ。設定に応じて更新される。"],["MANUAL","自分で残す手動バックアップ。名前を付けて管理する。"]],"tip":"同期エラーや容量警告が出たら、正常データを上書きせずバックアップを確認。","en":["Storage and sync","Local storage keeps data on this device and has capacity limits.","Cloud sync uses the signed-in account; check its status.","PERIODIC is an automatically updated backup.","MANUAL is a named backup you create and keep.","If sync or capacity warnings appear, preserve good data and check backups."],"alias":"クラウド ローカル PERIODIC 自動保存","page":44},{"group":"DATA","groupJa":"保存・トラブル対処","groupEn":"Storage and troubleshooting","title":"MANUALで保存・復元する","sub":"大きな変更の前に","steps":[["手動保存","バックアップ / 復元の「MANUALを作成」を使い、分かりやすい名前を設定する。"],["上書き保存","既存のMANUALスロットを明示的に選択して更新する。"],["復元","保存日時・内容を確認して選ぶ。復元中は同期が保留される。"],["同期再開","復元データで再開してよいか確認し、再開操作を行う。"]],"tip":"必要に応じてファイル書き出し。以前のPERIODICを保護してから再開する設計。","en":["MANUAL backups and restore","Create a named MANUAL in Backup / restore.","Explicitly select an existing MANUAL slot to overwrite.","Check dates and contents before restoring; sync is held during restoration.","Only resume saving and cloud sync after confirming the restored data.","Export important backups. The previous PERIODIC is protected before resuming."],"alias":"同期保留 復元モード 上書き MANUAL バックアップ 同期再開","page":45},{"group":"DATA","groupJa":"保存・トラブル対処","groupEn":"Storage and troubleshooting","title":"よくある困りごと：教材・演習","sub":"まずここを確認","steps":[["教材が見つからない","アカウント・科目・フォルダ・検索条件を確認。"],["追加したのに出題されない","クイズフォルダに含まれているか、対応する更新操作を確認。"],["クイズを開始できない","問題数、出題対象、選択肢に必要な教材数、形式の組合せを確認。"],["AIの回答がおかしい","原文と設定を確認して編集・再生成。採点の異議機能も活用。"]],"tip":"いきなり教材やフォルダを削除しない。設定を1つずつ確認。","en":["Troubleshoot materials and quizzes","Check the account, subject, folder and search filter.","Check that new items are included in the quiz set.","Check count, selection, enough choices and compatible question types.","Check source and settings; edit, regenerate or challenge grading where supported.","Do not delete folders as a first troubleshooting step."],"alias":"問題が出ない クイズできない 誤判定","page":46},{"group":"DATA","groupJa":"保存・トラブル対処","groupEn":"Storage and troubleshooting","title":"よくある困りごと：ログイン・保存","sub":"データを失わないために","steps":[["ログインできない","IFTY ID・パスワードを確認。必要なら復旧コードで復旧。"],["同期が進まない","ネット接続・保存警告を確認し、無理な再同期は避ける。"],["端末容量の警告","警告の「今のデータを書き出す」を優先し、必要に応じて「端末保存を再試行」を使う。"],["不具合を報告","使った教科・画面・操作・エラー文・端末・時刻を伝える。"]],"tip":"パスワード・復旧コード・セッショントークンは報告に含めない。","en":["Troubleshoot login and storage","Check ID/password; use the recovery code if needed.","Check network and storage warnings; avoid forced sync.","Export current data before retrying local storage according to the warning.","Report the subject, screen, operation, error, device and time.","Never include passwords, recovery codes or session tokens in reports."],"alias":"QuotaExceeded 保存できない 容量 端末保存 再試行 復旧コード エラー","page":47},{"group":"DATA","groupJa":"保存・トラブル対処","groupEn":"Storage and troubleshooting","title":"安全に使うための注意","sub":"全校配布で必ず伝えること","steps":[["AIの情報","教材・翻訳・採点は誤る可能性がある。授業資料や辞書で確認。"],["入力する情報","氏名・住所・電話番号・パスワード・秘密情報は送らない。"],["共有・画像","共有してよい教材だけを使い、権利と他人の情報に配慮する。"],["共用端末","学習後ログアウト。復旧コードは他人に渡さない。"]],"tip":"学校の利用ルールに従う。利用制限や通信障害がある場合は保存済み教材を活用。","en":["Safe use","AI content, translation and grading may be wrong; verify against course materials.","Do not submit names, addresses, phone numbers, passwords or secrets.","Only share permitted material; respect rights and privacy.","Sign out of shared devices; do not share recovery codes.","Follow school rules and use saved material during AI or connection limits."],"alias":"個人情報 プライバシー 安全","page":48}];
+    const esc = value => escapeHtml(String(value ?? ''));
+    const ja = getIftyHomeSubjectNameMode() === 'ja';
+    const groups = [...new Set(topics.map(topic => topic.group))];
+    const groupHtml = groups.map(key => {
+      const entries = topics.filter(topic => topic.group === key);
+      const heading = ja ? entries[0].groupJa : entries[0].groupEn;
+      return `<details data-ifty260-manual-group${key === 'START' ? ' open' : ''}>
+        <summary>${esc(heading)} <span style="font-weight:600;opacity:.75;">(${entries.length})</span></summary>
+        <div class="ifty-manual-guide-content" style="display:grid;gap:8px;padding:0 8px 10px;min-width:0;">
+          ${entries.map(topic => {
+            const index = [topic.group,topic.groupJa,topic.groupEn,topic.title,topic.sub,topic.tip,topic.alias,...topic.steps.flat(),...topic.en].join(' ');
+            const title = ja ? topic.title : topic.en[0];
+            const steps = ja ? topic.steps.map(step => `<li><strong>${esc(step[0])}</strong><br>${esc(step[1])}</li>`).join('') : topic.en.slice(1,5).map(step => `<li>${esc(step)}</li>`).join('');
+            return `<details data-ifty260-manual-topic data-ifty260-search="${esc(index).replace(/'/g,'&#39;')}" style="min-width:0;overflow-wrap:anywhere;">
+              <summary style="min-height:44px;box-sizing:border-box;">${esc(title)}</summary>
+              <div class="ifty-manual-guide-content" style="font-size:14px;line-height:1.75;overflow-wrap:anywhere;">
+                ${ja ? `<p>${esc(topic.sub)}</p>` : ''}<ol>${steps}</ol>
+                <div class="ifty-manual-guide-tip" style="font-size:13px;line-height:1.65;"><strong>${ja?'ポイント':'Tip'}</strong> ${esc(ja ? topic.tip : topic.en[5])}</div>
+              </div>
+            </details>`;
+          }).join('')}
+        </div>
+      </details>`;
+    }).join('');
+    return `<div class="ifty-manual-guide-group" data-ifty260-manual-guide style="min-width:0;">
+      <div class="ifty-manual-guide-hero">
+        <div class="ifty-manual-guide-hero-title">${ifty216Markup('目的別・最新操作ガイド','Current operation guide')} · STEP${IFTY_APP_STEP}</div>
+        <div class="ifty-manual-guide-hero-text">${ifty216Markup('知りたい機能を開くか、困っていることを検索してください。端末内の説明を検索するためALLIAの利用枠は消費しません。','Open a topic or search for a problem. This local guide search does not use ALLIA quota.')}</div>
+      </div>
+      <div class="ifty-manual-lookup" style="margin:0;min-width:0;">
+        <label for="ifty260ManualSearch" class="ifty-manual-lookup-title">${ifty216Markup('使い方を検索','Search the guide')}</label>
+        <input id="ifty260ManualSearch" type="search" class="ifty-manual-lookup-input" data-ifty260-manual-search autocomplete="off" style="width:100%;box-sizing:border-box;font-size:16px;min-height:44px;margin-top:8px;" placeholder="${ifty216Markup('例：出題されない、漢文、同期、ALLIA','e.g. quiz, KANBUN, sync, ALLIA')}">
+        <p class="ifty-manual-lookup-status" data-ifty260-manual-status role="status" aria-live="polite" style="margin:7px 0 0;">${topics.length} ${ifty216Markup('項目','topics')}</p>
+      </div>
+      <style>[data-ifty260-manual-guide] [hidden]{display:none!important;}</style>
+      ${groupHtml}
+    </div>`;
+  }
+
+  function filterIfty260ManualGuide(input) {
+    const root = input.closest('[data-ifty260-manual-guide]');
+    if (!root) return;
+    const norm = value => String(value ?? '').normalize('NFKC').toLowerCase().trim();
+    const terms = norm(input.value).split(/[\s　、,]+/u).filter(Boolean);
+    let count = 0;
+    root.querySelectorAll('[data-ifty260-manual-group]').forEach(group => {
+      let matches = 0;
+      group.querySelectorAll('[data-ifty260-manual-topic]').forEach(topic => {
+        const hay = norm(topic.dataset.ifty260Search);
+        const visible = terms.every(term => hay.includes(term));
+        topic.hidden = !visible;
+        if (visible) matches++;
+      });
+      group.hidden = matches === 0;
+      if (terms.length) group.open = matches > 0;
+      else group.open = group === root.querySelector('[data-ifty260-manual-group]');
+      count += matches;
+    });
+    const status = root.querySelector('[data-ifty260-manual-status]');
+    if (status) status.textContent = count ? `${count} ${ifty216T('項目','topics')}` : ifty216T('該当なし。短い語句や機能名で検索してください。','No matches. Try a shorter keyword or feature name.');
+  }
+
   function renderIftyGuideSection() {
     return `
       <div class="ifty-manual-guide">
@@ -29565,10 +29655,14 @@ touch-action: none;
         </div>
 
         <div class="ifty-manual-guide-note">
-          <strong>${ifty216Markup("画面右下のMANUALはいつでも開けます。","Open the manual at any time from the lower right.")}</strong> ヘッダーをドラッグして移動、<b>−</b>またはMANUALの欄外を押すと最小化、<b>×</b>で閉じられます。各ページの上部・下部にある「戻る」から一覧へ戻れます。<br>後から追加された機能は、すぐ下の<strong>${ifty216Markup("追加機能","ADDED FEATURES")}</strong>で確認できます。
+          <strong>${ifty216Markup("画面右下のMANUALはいつでも開けます。","Open the manual at any time from the lower right.")}</strong> ヘッダーをドラッグして移動、<b>−</b>またはMANUALの欄外を押すと最小化、<b>×</b>で閉じられます。各ページの上部・下部にある「戻る」から一覧へ戻れます。<br>${ifty216Markup("最新の操作方法はすぐ下の目的別ガイドで確認できます。従来の説明は下部の補足に残しています。","Use the current purpose-based guide below. Earlier explanations are retained under supplementary help.")}
         </div>
 
 
+        ${renderIfty260ManualGuide()}
+        <details>
+          <summary>${ifty216Markup('補足：従来の操作説明（旧ガイド）','Supplement: earlier operating guide')}</summary>
+          <div class="ifty-manual-guide-content" style="display:grid;gap:12px;">
         <!-- STEP153: STEP104〜152で追加された機能の操作説明。旧解説は変更しない。 -->
         <div class="ifty-manual-guide-group" id="iftyManualNewFunctions">
           <div class="ifty-manual-guide-heading">${ifty216Markup("追加機能 · STEP104–152","ADDED FEATURES · STEP104–152")}</div>
@@ -29939,6 +30033,8 @@ touch-action: none;
             </div>
           </details>
         </div>
+          </div>
+        </details>
       </div>
     `;
   }
@@ -30577,6 +30673,10 @@ touch-action: none;
         saveState(state);
         body.scrollTop = 0;
       }
+    });
+
+    body.addEventListener('input', (e) => {
+      if (e.target.matches?.('[data-ifty260-manual-search]')) filterIfty260ManualGuide(e.target);
     });
 
     body.addEventListener('keydown', (e) => {
