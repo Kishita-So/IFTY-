@@ -1,3 +1,4 @@
+// IFTY STEP262: Dark-mode quiz question text contrast fix.
 // IFTY STEP259: KANBUN generation/annotation consistency, AI output quality and regeneration protection.
 // IFTY STEP255: mistake journal and pre-answer reminders.
 // IFTY STEP252: bounded cloud transfers, staged commit and per-part retries.
@@ -36,7 +37,7 @@
 // Q3 STEP111：クラス配布用UX
 // 初回ガイド / STEP表示 / 更新検知 / 不具合報告
 // ==========================================
-const IFTY_APP_STEP = 261;
+const IFTY_APP_STEP = 262;
 const IFTY_FIRST_RUN_GUIDE_VERSION = 1;
 let iftyRemoteAppStep = 0;
 let iftyUpdateCheckPromise = null;
@@ -27694,7 +27695,7 @@ async function renderQuizPlayer(setId) {
   modal.innerHTML=`
     <div tabindex="0 onkeydown="handleIftyQuizKeydown(event,'${set.id}')" style="background:white;border-radius:14px;width:min(700px,100%);padding:20px;box-shadow:0 15px 45px rgba(0,0,0,.28);outline:none;">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;"><div style="color:#7c3aed;font-size:.88em;font-weight:bold;">${escapeHtml(set.name)} ・ ${p.index+1}/${p.queue.length} ・ ${quizTypeLabel(q.quizType)}${['listening','inflection','truefalse','accent_tap'].includes(q.quizType)?'':` ・ ${quizDirectionLabel(q.direction==='jp_to_en'?'jp_to_en':'en_to_jp')}`}</div><button onclick="pauseQuizSet('${set.id}')" style="background:#ede9fe;color:#5b21b6;border:none;border-radius:6px;padding:7px 10px;cursor:pointer;">${set.systemReview?'✕ 終了':ifty216T("⏸ 一時中断","⏸ Pause")}</button></div>
-      <div style="margin-top:15px;padding:18px;background:#faf5ff;border:2px solid #ddd6fe;border-radius:10px;color:#2e1065;line-height:1.65;font-size:1.08em;white-space:pre-wrap;">${escapeHtml(q.question||'')}</div>
+      <div style="margin-top:15px;padding:18px;background:#faf5ff;border:2px solid #ddd6fe;border-radius:10px;color:#f5eaff;line-height:1.65;font-size:1.08em;white-space:pre-wrap;">${escapeHtml(q.question||'')}</div>
       ${q.audioText?`<div style="margin-top:10px;display:flex;justify-content:center;gap:6px;align-items:center;flex-wrap:wrap;"><button onclick="speakQuizAudio('${set.id}')" style="background:#0ea5e9;color:white;border:none;border-radius:8px;padding:10px 16px;font-weight:bold;cursor:pointer;">${ifty216Markup("🔊 音声を再生","🔊 Play audio")}</button><span style="font-size:.72em;color:#64748b;font-weight:800;">${ifty216Markup("速度","Speed")}</span>${[0.75,0.9,1].map(rate=>`<button type="button" onclick="setIftyListeningRate(${rate}); speakQuizAudio('${set.id}')" style="border:1px solid ${iftyListeningRate===rate?'#0284c7':'#cbd5e1'};background:${iftyListeningRate===rate?'#e0f2fe':'white'};color:#0369a1;border-radius:6px;padding:6px 8px;font-size:.76em;cursor:pointer;">${rate}×</button>`).join('')}</div>`:''}
       ${q.ifty175Fallback?'<div style="background:#fff7ed;border:1px solid #fdba74;color:#78350f;border-radius:8px;padding:9px;margin-top:10px;">⚠ ALLIAの生成に失敗したため保存済み教材から無AIで出題しています。表現違いは結果表示を確認してください。</div>':''}${q.instruction?`<div style="margin-top:7px;color:#64748b;font-size:.82em;">${escapeHtml(q.instruction)}</div>`:''}
       <div style="margin-top:9px;display:flex;justify-content:flex-end;"><button type="button" onclick="openIftyQuizAllia('${set.id}')" style="border:1px solid #c4b5fd;background:#faf5ff;color:#6d28d9;border-radius:8px;padding:8px 11px;font-weight:900;cursor:pointer;">🤖 ALLIA</button></div>
